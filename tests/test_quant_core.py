@@ -510,3 +510,268 @@ def test_save_positions_without_token_stays_local(monkeypatch, tmp_path):
     assert ok is False
     assert "GITHUB_TOKEN" in info
     assert (tmp_path / "positions.json").exists()
+
+
+def _statements(rows):
+    out = []
+    for day, eps, revenue, gross in rows:
+        out.append({"date": day, "type": "EPS", "value": eps, "origin_name": "基本每股盈餘"})
+        out.append({"date": day, "type": "Revenue", "value": revenue, "origin_name": "營業收入"})
+        out.append({"date": day, "type": "GrossProfit", "value": gross, "origin_name": "營業毛利"})
+    return pd.DataFrame(out)
+
+
+def _price_panel(n=8, close=None, ma=None, vol=None, gate1=None, gate2=None):
+    close = np.full(n, 100.0) if close is None else np.asarray(close, dtype=float)
+    ma = np.full(n, 100.0) if ma is None else np.asarray(ma, dtype=float)
+    vol = np.full(n, 1.0) if vol is None else np.asarray(vol, dtype=float)
+    frame = pd.DataFrame(
+        {
+            "date": pd.bdate_range("2026-11-02", periods=n),
+            "close": close,
+            "20MA": ma,
+            "vol_ratio": vol,
+        }
+    )
+    if gate1 is not None:
+        frame["gate1"] = gate1
+        frame["gate2"] = 0 if gate2 is None else gate2
+        frame["foreign_net"] = 10
+        frame["trust_net"] = 0
+        frame["margin_change"] = -5
+    return frame
+
+
+def test_reason_templates_use_plain_numbers():
+    decline = qc.render_reason("rev_decline_on", n=2, detail="10 月 −11%、11 月 −10%")
+    assert decline == "紅旗：營收連 2 個月衰退（10 月 −11%、11 月 −10%），代表生意在變小"
+    reclaim = qc.render_reason(
+        "reclaim_on", close="104", ma="102", ma_prev="100", ratio="1.8", date="2026-12-10"
+    )
+    assert "收盤 104 站上月線 102，且月線開始上彎" in reclaim
+    assert "代表短線買方轉強" in reclaim
+    assert "2026-12-10" in reclaim
+    assert qc.REASON_TEMPLATES["conclusion_weak"] == "體質偏弱，不宜攤平，先觀察"
+    assert qc.REASON_TEMPLATES["conclusion_strengthening"] == "轉強跡象增加，可列入重點觀察"
+    assert qc.RESEARCH_FOOTER == "僅供研究參考，非投資建議"
+
+
+def test_plain_conclusion_rules():
+    weak = {"passed": 1, "red_count": 3, "new_red_count": 1, "known_signals": 5, "known_reds": 3}
+    strong = {"passed": 3, "red_count": 1, "new_red_count": 0, "known_signals": 5, "known_reds": 3}
+    mixed = {"passed": 4, "red_count": 1, "new_red_count": 1, "known_signals": 5, "known_reds": 3}
+    quiet = {"passed": 1, "red_count": 1, "new_red_count": 0, "known_signals": 5, "known_reds": 3}
+    empty = {"passed": 0, "red_count": 0, "new_red_count": 0, "known_signals": 0, "known_reds": 0}
+    assert qc.plain_conclusion(weak) == "體質偏弱，不宜攤平，先觀察"
+    assert qc.plain_conclusion(strong) == "轉強跡象增加，可列入重點觀察"
+    assert "新紅旗" in qc.plain_conclusion(mixed)
+    assert qc.plain_conclusion(quiet) == "訊號與紅旗都不突出，維持觀察即可"
+    assert qc.plain_conclusion(empty) == "資料不足，先看已公布的數字，暫不解讀方向"
+
+
+def test_revenue_yoy_and_decline_red_flag():
+    revenue = pd.DataFrame(
+        {
+            "date": ["2026-10-01", "2026-11-01"],
+            "revenue": [100, 90],
+            "revenue_year": [-11, -10],
+        }
+    )
+    report = qc.assess_turnaround(None, revenue, None)
+    signal = report["signals"][0]
+    flag = report["red_flags"][0]
+    assert signal["status"] == "未過"
+    assert signal["date"] == "2026-11-01"
+    assert "−10%" in signal["reason"]
+    assert flag["on"] is True
+    assert flag["reason"] == "紅旗：營收連 2 個月衰退（10 月 −11%、11 月 −10%），代表生意在變小"
+    assert report["summary"] == "翻身訊號 0/5、紅旗 1"
+    assert report["conclusion"] == "體質偏弱，不宜攤平，先觀察"
+
+    growing = pd.DataFrame({"date": ["2026-11-01"], "revenue_year": [8]})
+    grown = qc.assess_turnaround(None, growing, None)
+    assert grown["signals"][0]["passed"] is True
+    assert "生意比去年同月更大" in grown["signals"][0]["reason"]
+    assert grown["red_flags"][0]["on"] is False
+
+
+def test_reclaim_uses_the_cross_day_volume_and_ma60():
+    reclaim = _price_panel(
+        close=[98, 99, 99, 100, 101, 104, 105, 104],
+        ma=[100, 100, 100, 100, 100.5, 101, 101.5, 102],
+        vol=[1, 1, 1, 1, 1.8, 0.8, 0.8, 0.8],
+    )
+    report = qc.assess_turnaround(reclaim, None, None)
+    signal = next(item for item in report["signals"] if item["id"] == "reclaim")
+    assert signal["passed"] is True
+    assert "收盤 104 站上月線 102，且月線開始上彎" in signal["reason"]
+    assert "1.8" in signal["reason"]
+
+    thin = _price_panel(
+        close=[98, 99, 99, 100, 101, 104, 105, 104],
+        ma=[100, 100, 100, 100, 100.5, 101, 101.5, 102],
+        vol=[1, 1, 1, 1, 1.2, 3, 3, 3],
+    )
+    missed = qc.assess_turnaround(thin, None, None)
+    missed_sig = next(item for item in missed["signals"] if item["id"] == "reclaim")
+    assert missed_sig["status"] == "未過"
+    assert "1.2" in missed_sig["reason"]
+
+    rising = np.concatenate([np.full(69, 100.0), [110.0]])
+    ma60_panel = _price_panel(n=70, close=rising, ma=np.full(70, 90.0), vol=np.full(70, 2.0))
+    ma60_panel.loc[ma60_panel.index[-6], "20MA"] = 80
+    checked = qc.assess_turnaround(ma60_panel, None, None)
+    ma60 = next(item for item in checked["signals"] if item["id"] == "ma60")
+    assert ma60["passed"] is True
+    assert "站上季線" in ma60["reason"]
+    assert "多方" in ma60["reason"]
+
+
+def test_chips_reuse_gate_columns_and_financial_red_flags():
+    panel = _price_panel(n=6, gate1=1, gate2=1)
+    report = qc.assess_turnaround(panel, None, None)
+    chips = next(item for item in report["signals"] if item["id"] == "chips")
+    assert chips["passed"] is True
+    assert "籌碼從融資轉到法人" in chips["reason"]
+
+    idle = _price_panel(n=6, gate1=0, gate2=0)
+    off = qc.assess_turnaround(idle, None, None)
+    assert next(item for item in off["signals"] if item["id"] == "chips")["status"] == "未過"
+
+    loss = _statements([("2026-06-30", 1.0, 100, 30), ("2026-09-30", -0.4, 100, 28)])
+    lost = qc.assess_turnaround(None, None, loss)
+    quarter = next(item for item in lost["red_flags"] if item["id"] == "quarter_loss")
+    assert quarter["on"] is True
+    assert quarter["reason"] == "紅旗：最新一季 EPS −0.4（2026-09-30），代表該季沒有賺錢"
+    fund = next(item for item in lost["signals"] if item["id"] == "fundamental")
+    assert fund["status"] == "未過"
+
+    healthier = _statements([("2026-06-30", 0.8, 100, 30), ("2026-09-30", 1.2, 100, 35)])
+    better = qc.assess_turnaround(None, None, healthier)
+    assert next(item for item in better["signals"] if item["id"] == "fundamental")["passed"] is True
+    assert "毛利變好" in better["signals"][3]["reason"]
+
+    fading = _statements(
+        [
+            ("2026-03-31", 1.0, 100, 40),
+            ("2026-06-30", 1.0, 100, 35),
+            ("2026-09-30", 1.0, 100, 30),
+        ]
+    )
+    faded = qc.assess_turnaround(None, None, fading)
+    drop = next(item for item in faded["red_flags"] if item["id"] == "gm_drop")
+    assert drop["on"] is True
+    assert "毛利率連 2 季下滑" in drop["reason"]
+    assert "利潤在變少" in drop["reason"]
+
+
+def test_missing_turnaround_inputs_are_explicit():
+    report = qc.assess_turnaround(None, None, None)
+    assert report["summary"] == "翻身訊號 0/5、紅旗 0"
+    assert all(item["status"] == "無資料" for item in report["signals"])
+    assert all("無資料" in item["reason"] for item in report["signals"] + report["red_flags"])
+    junk = qc.assess_turnaround(pd.DataFrame({"x": [1]}), pd.DataFrame({"y": ["a"]}), "nope")
+    assert junk["summary"] == "翻身訊號 0/5、紅旗 0"
+    assert "無資料" in junk["signals"][0]["reason"]
+
+
+def test_push_block_keeps_on_and_changed_reasons_only():
+    revenue = pd.DataFrame({"date": ["2026-10-01", "2026-11-01"], "revenue_year": [-11, -10]})
+    report = qc.assess_turnaround(None, revenue, None)
+    block = qc.format_ticker_block(
+        "2409",
+        report,
+        alert={"date": "2026-12-10", "entry": "紅燈", "exit": "離場OK"},
+        note="對照組：不看好",
+    )
+    assert "生意在變小" in block
+    assert "訊號未亮：月營收年增率" not in block
+    assert "無資料" not in block
+    assert block.endswith("白話結論：" + report["conclusion"])
+    qc.apply_turnaround_changes(
+        report,
+        {"date": "2026-11-01", "signals": {"revenue_yoy": True}, "red_flags": {}},
+    )
+    changed = qc.format_ticker_block(
+        "2409",
+        report,
+        alert={"date": "2026-12-10", "entry": "紅燈", "exit": "離場OK"},
+        note="對照組：不看好",
+    )
+    assert "今日變化" in changed
+    assert "訊號未亮：月營收年增率" in changed
+    full = qc.format_ticker_block("2409", report, full=True)
+    assert "無資料" in full
+    block = changed
+    overview = qc.format_daily_overview(
+        "0050 收盤 100 在月線 90 之上，近 20 日 +1%，代表大盤短線偏強",
+        {"綠燈": 0, "黃燈": 1, "紅燈": 2, "僅觀察": 0, "資料失敗": 0},
+        {"2409": report},
+        "對照組：看好尚未標記；不看好平均今日 −1%、自加入無資料",
+    )
+    text = qc.format_close_report(overview, [block], now=datetime(2026, 12, 10, 20, 30))
+    assert "【今日總覽】" in text
+    assert "燈號：綠 0、黃 1、紅 2" in text
+    assert text.strip().endswith("僅供研究參考，非投資建議")
+    assert "買賣" not in text
+
+
+def test_turnaround_snapshot_keeps_yesterdays_baseline():
+    report = qc.assess_turnaround(
+        None, pd.DataFrame({"date": ["2026-11-01"], "revenue_year": [8]}), None
+    )
+    state: dict = {}
+    qc.store_turnaround_snapshot(state, "1590", "2026-12-10", report)
+    assert qc.turnaround_baseline(state, "1590", "2026-12-10") is None
+    later = qc.assess_turnaround(
+        None, pd.DataFrame({"date": ["2026-12-01"], "revenue_year": [-3]}), None
+    )
+    qc.store_turnaround_snapshot(state, "1590", "2026-12-11", later)
+    baseline = qc.turnaround_baseline(state, "1590", "2026-12-11")
+    assert baseline["date"] == "2026-12-10"
+    assert baseline["signals"]["revenue_yoy"] is True
+    qc.apply_turnaround_changes(later, baseline)
+    assert later["signals"][0]["newly_off"] is True
+    qc.store_turnaround_snapshot(state, "1590", "2026-12-11", later)
+    assert qc.turnaround_baseline(state, "1590", "2026-12-11")["date"] == "2026-12-10"
+
+
+def test_market_and_control_group_sentences():
+    up = pd.DataFrame({"close": np.linspace(100, 120, 25), "20MA": np.linspace(90, 110, 25)})
+    assert "之上" in qc.market_state_sentence(up)
+    assert "偏強" in qc.market_state_sentence(up)
+    down = pd.DataFrame({"close": np.linspace(120, 100, 25), "20MA": np.linspace(130, 110, 25)})
+    assert "之下" in qc.market_state_sentence(down)
+    assert "偏弱" in qc.market_state_sentence(down)
+    assert qc.market_state_sentence(pd.DataFrame({"close": [1, 2]})) == "0050 月線或近 20 日漲跌無資料"
+    sentence = qc.control_group_sentence(
+        [
+            {"note": "對照組：看好", "day_pct": 1.0, "since_pct": 2.0},
+            {"note": "對照組：看好", "day_pct": 3.0, "since_pct": 4.0},
+            {"note": "對照組：不看好", "day_pct": -1.0, "since_pct": None},
+        ]
+    )
+    assert sentence == "對照組：看好平均今日 +2%、自加入 +3%；不看好平均今日 −1%、自加入 無資料"
+
+
+def test_watchlist_notes_roundtrip_and_control_merge():
+    text = "6217\n1590 對照組：看好 @2026-12-10\n# 註解\n3034|對照組：看好|2026-12-01\n"
+    entries = qc.parse_watchlist_entries(text)
+    assert [item["code"] for item in entries] == ["6217", "1590", "3034"]
+    assert entries[1]["note"] == "對照組：看好"
+    assert entries[1]["added"] == "2026-12-10"
+    assert entries[2]["added"] == "2026-12-01"
+    assert qc.parse_watchlist(text) == ["6217", "1590", "3034"]
+    assert qc.parse_watchlist_entries(qc.format_watchlist(entries)) == entries
+    merged = qc.merge_watchlist_entries(entries, today="2026-12-10")
+    codes = [item["code"] for item in merged]
+    assert codes[0] == "6217"
+    for code in ("1590", "3034", "2409", "1101"):
+        assert codes.count(code) == 1
+    assert next(item for item in merged if item["code"] == "2409")["note"] == "對照組：不看好"
+    assert next(item for item in merged if item["code"] == "1101")["note"] == "對照組：不看好"
+    assert next(item for item in merged if item["code"] == "1590")["added"] == "2026-12-10"
+    assert next(item for item in merged if item["code"] == "3034")["added"] == "2026-12-01"
+    again = qc.merge_watchlist_entries(merged, today="2026-12-11")
+    assert [item["code"] for item in again] == codes
+    assert next(item for item in again if item["code"] == "2409")["added"] == "2026-12-10"

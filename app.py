@@ -29,8 +29,8 @@ def _github_cfg_from_secrets() -> dict:
 github_cfg = qc.load_github_config(_github_cfg_from_secrets())
 
 if "watchlist_editor" not in st.session_state:
-    saved_watchlist = qc.load_watchlist_durable(github_cfg)
-    st.session_state.watchlist_editor = "\n".join(saved_watchlist or ["6217"])
+    saved_entries = qc.load_watchlist_entries(github_cfg)
+    st.session_state.watchlist_editor = qc.format_watchlist(saved_entries).strip("\n") or "6217"
 
 candidate_code = st.sidebar.text_input(
     "新增監測股別",
@@ -38,21 +38,22 @@ candidate_code = st.sidebar.text_input(
 )
 if st.sidebar.button("＋ 加入候選", use_container_width=True):
     candidate_code = candidate_code.strip()
-    current_codes = qc.parse_watchlist(st.session_state.watchlist_editor)
+    current_entries = qc.parse_watchlist_entries(st.session_state.watchlist_editor)
+    current_codes = [entry["code"] for entry in current_entries]
     if not candidate_code:
         st.sidebar.warning("請先輸入股票代號")
     elif candidate_code in current_codes:
         st.sidebar.info(f"{candidate_code} 已在清單中")
     else:
-        current_codes.append(candidate_code)
-        st.session_state.watchlist_editor = "\n".join(current_codes)
+        current_entries.append({"code": candidate_code, "note": "", "added": ""})
+        st.session_state.watchlist_editor = qc.format_watchlist(current_entries).strip("\n")
         st.session_state.active_stock = candidate_code
 
 watchlist_raw = st.sidebar.text_area(
-    "自選清單（多檔，每行一個代號）",
+    "自選清單（每行一個代號，可加註記）",
     key="watchlist_editor",
-    height=140,
-    help="按儲存後寫入永久庫（GitHub persistent-data）；除非手動刪除，否則隔日／重開仍保留",
+    height=160,
+    help="例如 1590 對照組：看好 @2026-12-10。按儲存後寫入 GitHub persistent-data，註記會保留。",
 )
 watchlist_codes = qc.parse_watchlist(watchlist_raw)
 if not watchlist_codes:
@@ -61,7 +62,7 @@ if st.session_state.get("active_stock") not in watchlist_codes:
     st.session_state.active_stock = watchlist_codes[0]
 st.sidebar.caption(f"目前候選：{len(watchlist_codes)} 檔")
 if st.sidebar.button("💾 儲存自選清單", type="primary", use_container_width=True):
-    ok, info = qc.save_watchlist_durable(watchlist_codes, cfg=github_cfg)
+    ok, info = qc.save_watchlist_durable(cfg=github_cfg, text=watchlist_raw)
     if ok:
         st.sidebar.success(info)
     else:
@@ -127,7 +128,29 @@ def cached_disp(sid, start, end, token, manual):
     return qc.disposition_status(sid, start, end, token, manual)
 
 
+@st.cache_data(ttl=3600)
+def cached_fundamentals(sid, start, end, token, _schema="fund_v1"):
+    revenue = qc.fetch_data("TaiwanStockMonthRevenue", sid, start, end, token)
+    financials = qc.fetch_data("TaiwanStockFinancialStatements", sid, start, end, token)
+    return revenue, qc._fetch_error(revenue) or "", financials, qc._fetch_error(financials) or ""
+
+
+@st.cache_data(ttl=600)
+def cached_notify_state(_schema="notify_v1"):
+    try:
+        return qc.load_notify_state(github_cfg)
+    except Exception:
+        return {}
+
+
+watchlist_entries = qc.parse_watchlist_entries(watchlist_raw)
+watchlist_notes = {entry["code"]: entry.get("note") or "" for entry in watchlist_entries}
+watchlist_added = {entry["code"]: entry.get("added") or "" for entry in watchlist_entries}
+
 st.title(f"📊 {stock_id} 客觀交易訊號審核")
+if watchlist_notes.get(stock_id):
+    added_label = f"｜加入日 {watchlist_added[stock_id]}" if watchlist_added.get(stock_id) else ""
+    st.caption(f"{watchlist_notes[stock_id]}{added_label}")
 if not api_token:
     st.warning("👈 請先輸入 FinMind API Token")
     st.stop()
@@ -207,6 +230,72 @@ else:
     st.error("🔴 **紅燈：條件未齊。**")
 if int(latest["brewing"]) == 1 and not gate3:
     st.info("⏳ 達標前預警：第三關醞釀中（門檻未放寬）")
+
+
+def _assess_turnaround(panel, sid: str) -> dict:
+    fund_start, fund_end = qc.date_range(max(int(lookback_years), 2))
+    revenue, rev_err, financials, fin_err = cached_fundamentals(sid, fund_start, fund_end, api_token)
+    if rev_err:
+        revenue = pd.DataFrame()
+    if fin_err:
+        financials = pd.DataFrame()
+    report = qc.assess_turnaround(panel, revenue, financials)
+    baseline = qc.turnaround_baseline(
+        cached_notify_state(),
+        sid,
+        report.get("data_date") or "",
+    )
+    return qc.apply_turnaround_changes(report, baseline)
+
+
+def _turnaround_table(report: dict) -> pd.DataFrame:
+    rows = []
+    for item in report.get("signals") or []:
+        status = item["status"]
+        if item.get("newly_on"):
+            status += "｜今日新亮"
+        elif item.get("newly_off"):
+            status += "｜今日熄滅"
+        rows.append(
+            {
+                "類型": "翻身訊號",
+                "名稱": item["name"],
+                "狀態": status,
+                "數值": item.get("value") or "無資料",
+                "資料日": item.get("date") or "—",
+                "說明": item.get("reason") or "無資料",
+            }
+        )
+    for item in report.get("red_flags") or []:
+        status = item["status"]
+        if item.get("newly_on"):
+            status += "｜今日新紅旗"
+        elif item.get("newly_off"):
+            status += "｜今日解除"
+        rows.append(
+            {
+                "類型": "紅旗",
+                "名稱": item["name"],
+                "狀態": status,
+                "數值": item.get("value") or "無資料",
+                "資料日": item.get("date") or "—",
+                "說明": item.get("reason") or "無資料",
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+selected_report = _assess_turnaround(usable, stock_id)
+st.markdown("## 收盤後翻身檢查")
+st.caption("五個翻身訊號與三個紅旗都列出。缺資料顯示「無資料」，不影響進場燈。")
+t1, t2, t3 = st.columns(3)
+t1.metric("翻身訊號", f"{selected_report['passed']}/5")
+t2.metric("紅旗", str(selected_report["red_count"]))
+t3.metric("新紅旗", str(selected_report.get("new_red_count") or 0))
+st.info(f"白話結論：{selected_report['conclusion']}")
+with st.expander(f"{stock_id} 全部訊號與紅旗說明", expanded=True):
+    st.dataframe(_turnaround_table(selected_report), hide_index=True, use_container_width=True)
+    st.caption(qc.RESEARCH_FOOTER)
 
 # ===== 區段高低定位（與進場燈分離）=====
 st.markdown("## 區段高低定位（與進場燈分開）")
@@ -907,28 +996,35 @@ st.markdown("---")
 st.markdown("## 自選清單掃描")
 codes = qc.parse_watchlist(watchlist_raw)
 scan_rows = []
+scan_reports = {}
+scan_panels = {}
+light_counts = {"綠": 0, "黃": 0, "紅": 0, "僅觀察": 0, "資料失敗": 0}
 with st.spinner("掃描自選…"):
     for code in codes:
+        note = watchlist_notes.get(code, "")
         u, scan_errs = cached_bundle(code, start_date, end_date, api_token)
         if u is None:
-            scan_rows.append(
-                {
-                    "代號": code,
-                    "狀態": "失敗",
-                    "原因": "；".join(scan_errs) if scan_errs else "無資料",
-                }
-            )
-            continue
-        L = u.iloc[-1]
-        pc = int(L["pass_count"])
-        xp = int(L["x_pass"])
-        dstat = cached_disp(code, start_date, end_date, api_token, code in manual_disposition_set)
-        entry_label = "綠" if pc == 3 else ("黃" if pc == 2 else "紅")
-        if pc == 3 and (dstat["active"] or market_weak):
-            entry_label = "僅觀察"
-        pz = qc.position_context(L, pc)
-        scan_rows.append(
-            {
+            light_counts["資料失敗"] += 1
+            row = {
+                "代號": code,
+                "狀態": "失敗",
+                "原因": "；".join(scan_errs) if scan_errs else "無資料",
+                "備註": note,
+            }
+            panel = None
+        else:
+            scan_panels[code] = u
+            panel = u
+            L = u.iloc[-1]
+            pc = int(L["pass_count"])
+            xp = int(L["x_pass"])
+            dstat = cached_disp(code, start_date, end_date, api_token, code in manual_disposition_set)
+            entry_label = "綠" if pc == 3 else ("黃" if pc == 2 else "紅")
+            if pc == 3 and (dstat["active"] or market_weak):
+                entry_label = "僅觀察"
+            light_counts[entry_label] += 1
+            pz = qc.position_context(L, pc)
+            row = {
                 "代號": code,
                 "收盤": round(float(L["close"]), 2),
                 "進場燈": entry_label,
@@ -943,20 +1039,53 @@ with st.spinner("掃描自選…"):
                 "乖離%": round(float(L["ma_gap_pct"]), 2),
                 "量比": round(float(L["vol_ratio"]), 2) if pd.notna(L["vol_ratio"]) else None,
                 "處置": "Y" if dstat["active"] else "",
+                "備註": note,
             }
-        )
+        report = _assess_turnaround(panel, code)
+        scan_reports[code] = report
+        row["翻身"] = f"{report['passed']}/5"
+        row["紅旗"] = report["red_count"]
+        row["白話結論"] = report["conclusion"]
+        scan_rows.append(row)
+
+control_rows = [
+    {
+        "note": watchlist_notes.get(code, ""),
+        "day_pct": qc.return_today(scan_panels.get(code)),
+        "since_pct": qc.return_since(scan_panels.get(code), watchlist_added.get(code, "")),
+    }
+    for code in codes
+]
+overview = qc.format_daily_overview(
+    qc.market_state_sentence(mkt),
+    light_counts,
+    scan_reports,
+    qc.control_group_sentence(control_rows),
+)
+st.markdown("### 今日總覽")
+st.text(overview)
+st.caption(qc.RESEARCH_FOOTER)
 st.dataframe(pd.DataFrame(scan_rows), hide_index=True, use_container_width=True)
+st.markdown("### 各檔說明")
+for code in codes:
+    report = scan_reports[code]
+    note = watchlist_notes.get(code, "")
+    label = f"{code} {note}".strip()
+    with st.expander(f"{label}｜{report['summary']}｜{report['conclusion']}", expanded=False):
+        st.dataframe(_turnaround_table(report), hide_index=True, use_container_width=True)
+        st.caption(qc.RESEARCH_FOOTER)
 
 st.markdown("---")
 st.markdown("## 定時監測與推播")
 st.markdown(
     """
 1. 推播通道見 `.streamlit/secrets.toml`（Gmail／Telegram／Discord）
-2. **固定推播**：交易日 **09:00 開盤／11:30 盤中／15:40 收盤**（台北）。週末與證交所休市不推播
-3. **達標即推播**：交易日 09:00–13:30 每 15 分鐘檢查；進場綠／黃／僅觀察、離場黃／紅或醞釀狀態改變時推播
-4. 推播內的「資料日」是 FinMind 最近已公告的交易日，盤中不是即時報價
-5. 持倉與推播去重狀態和自選清單一樣，寫在 GitHub `persistent-data`，不靠 Actions 快取
-6. 本機測試：`python scripts/daily_notify.py --force`
-7. 排程：`powershell -ExecutionPolicy Bypass -File scripts/register_windows_task.ps1`
+2. **13:00 盤中快照**（台北）：交易日檢查一次，進場綠／黃／僅觀察、離場黃／紅或醞釀狀態有變化才推
+3. **20:30 收盤後分析**（台北）：法人與融資資料出來後，推今日總覽與每檔翻身／紅旗；訊號有亮或今天有變化才寫原因
+4. 週末不排程。證交所休市由交易日曆略過，不推播
+5. 推播內的「資料日」是 FinMind 最近已公告的交易日，不是即時報價
+6. 持倉、自選、推播去重與昨日翻身狀態寫在 GitHub `persistent-data`
+7. 本機測試：`python scripts/daily_notify.py --slot close --dry-run`
+8. 排程：`powershell -ExecutionPolicy Bypass -File scripts/register_windows_task.ps1`
 """
 )

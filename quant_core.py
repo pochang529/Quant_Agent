@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -18,6 +19,13 @@ POSITIONS_PATH = DATA_DIR / "positions.json"
 STATE_PATH = DATA_DIR / "notify_state.json"
 WATCHLIST_PATH = DATA_DIR / "watchlist.txt"
 DEFAULT_WATCHLIST = ["6217"]
+# 對照組註記。寫進自選清單的可選 note，不影響燈號門檻。
+CONTROL_GROUP_NOTES = {
+    "1590": "對照組：看好",
+    "3034": "對照組：看好",
+    "2409": "對照組：不看好",
+    "1101": "對照組：不看好",
+}
 # Separate branch so Streamlit Cloud (tracking main) does not redeploy on every save.
 WATCHLIST_GITHUB_BRANCH = "persistent-data"
 WATCHLIST_GITHUB_PATH = "data/watchlist.txt"
@@ -134,11 +142,35 @@ def _redact_secret(text: str, secret: str) -> str:
     return text
 
 
+_FETCH_CACHE: dict[tuple[str, str, str, str], pd.DataFrame] = {}
+
+
+def clear_fetch_cache() -> None:
+    """Drop in-process FinMind responses. Tests and a new token can start clean."""
+    _FETCH_CACHE.clear()
+
+
+def _copy_frame(df: pd.DataFrame) -> pd.DataFrame:
+    out = df.copy()
+    err = df.attrs.get("fetch_error")
+    if err:
+        out.attrs["fetch_error"] = err
+    return out
+
+
 def fetch_data(dataset, data_id, start, end, token):
-    """Return a DataFrame. Failures are empty frames with attrs['fetch_error'] set."""
+    """Return a DataFrame. Failures are empty frames with attrs['fetch_error'] set.
+
+    Successful responses are reused for the life of the process so a close
+    report does not ask FinMind twice for the same stock and dataset.
+    """
     label = f"{dataset}/{data_id or '-'}"
     if not token:
         return _empty_fetch(f"{label}：缺少 FinMind token")
+    cache_key = (str(dataset), str(data_id or ""), str(start or ""), str(end or ""))
+    cached = _FETCH_CACHE.get(cache_key)
+    if cached is not None:
+        return _copy_frame(cached)
     url = "https://api.finmindtrade.com/api/v4/data"
     params = {
         "dataset": dataset,
@@ -163,7 +195,9 @@ def fetch_data(dataset, data_id, start, end, token):
         detail = resp.get("msg") or resp.get("message") or str(resp)[:180]
         detail = _redact_secret(str(detail), token)
         return _empty_fetch(f"{label} HTTP {response.status_code}：{detail}")
-    return pd.DataFrame(resp.get("data") or [])
+    df = pd.DataFrame(resp.get("data") or [])
+    _FETCH_CACHE[cache_key] = df
+    return df.copy()
 
 
 def _fetch_error(df: pd.DataFrame) -> str | None:
@@ -1277,13 +1311,102 @@ def save_notify_state(state: dict, cfg: dict | None = None) -> tuple[bool, str]:
     )
 
 
+_ADDED_RE = re.compile(r"@(\d{4}-\d{2}-\d{2})\s*$")
+
+
+def parse_watchlist_entries(text: str) -> list[dict]:
+    """One stock per line. Optional note and added date stay backward compatible.
+
+    `6217`、`1590 對照組：看好`、`1590 對照組：看好 @2026-12-10`、
+    `3034|對照組：看好|2026-12-10`. Whole-line `#` comments are ignored.
+    """
+    entries: list[dict] = []
+    seen: set[str] = set()
+    if not text:
+        return entries
+    normalized = text.replace("\ufeff", "").replace("\u3000", " ").replace(",", "\n")
+    for line in normalized.splitlines():
+        raw = line.strip().lstrip("\ufeff")
+        if not raw or raw.startswith("#"):
+            continue
+        added = ""
+        note = ""
+        if "|" in raw:
+            parts = [part.strip() for part in raw.split("|")]
+            code = parts[0]
+            note = parts[1] if len(parts) > 1 else ""
+            extra = parts[2] if len(parts) > 2 else ""
+            if re.fullmatch(r"\d{4}-\d{2}-\d{2}", extra):
+                added = extra
+            elif extra:
+                note = f"{note} {extra}".strip()
+        else:
+            matched = _ADDED_RE.search(raw)
+            if matched:
+                added = matched.group(1)
+                raw = raw[: matched.start()].strip()
+            bits = raw.split(None, 1)
+            code = bits[0] if bits else ""
+            note = bits[1].strip() if len(bits) > 1 else ""
+            if note.startswith("#"):
+                note = note[1:].strip()
+        code = code.strip()
+        if not code or code in seen:
+            continue
+        seen.add(code)
+        entries.append({"code": code, "note": note, "added": added})
+    return entries
+
+
+def format_watchlist(entries: list[dict]) -> str:
+    lines = []
+    for entry in entries:
+        code = str(entry.get("code") or "").strip()
+        if not code:
+            continue
+        note = str(entry.get("note") or "").strip()
+        added = str(entry.get("added") or "").strip()
+        if note and added:
+            lines.append(f"{code} {note} @{added}")
+        elif note:
+            lines.append(f"{code} {note}")
+        elif added:
+            lines.append(f"{code} @{added}")
+        else:
+            lines.append(code)
+    return "\n".join(lines) + ("\n" if lines else "")
+
+
 def parse_watchlist(text: str) -> list[str]:
-    codes = []
-    for line in text.replace("\ufeff", "").replace(",", "\n").splitlines():
-        code = line.strip().lstrip("\ufeff")
-        if code and not code.startswith("#") and code not in codes:
-            codes.append(code)
-    return codes
+    return [entry["code"] for entry in parse_watchlist_entries(text)]
+
+
+def merge_watchlist_entries(entries: list[dict] | None, today: str) -> list[dict]:
+    """Append the control-group tickers. Existing codes and their added dates stay."""
+    cleaned: list[dict] = []
+    seen: set[str] = set()
+    for raw in entries or []:
+        code = str(raw.get("code") or "").strip()
+        if not code or code in seen:
+            continue
+        seen.add(code)
+        cleaned.append(
+            {
+                "code": code,
+                "note": str(raw.get("note") or ""),
+                "added": str(raw.get("added") or ""),
+            }
+        )
+    for code, note in CONTROL_GROUP_NOTES.items():
+        if code in seen:
+            for item in cleaned:
+                if item["code"] == code:
+                    item["note"] = note
+                    break
+        else:
+            cleaned.append({"code": code, "note": note, "added": today})
+            seen.add(code)
+    return cleaned
 
 
 def _read_secrets_map() -> dict[str, str]:
@@ -1401,10 +1524,14 @@ def _watchlist_text(codes: list[str]) -> str:
     return "\n".join(normalized) + ("\n" if normalized else "")
 
 
+def _write_watchlist_text(text: str) -> None:
+    _ensure_data_dir()
+    WATCHLIST_PATH.write_text(text, encoding="utf-8")
+
+
 def save_watchlist_file(codes: list[str]):
     """Local cache only. Streamlit Cloud disk is ephemeral — use save_watchlist_durable."""
-    _ensure_data_dir()
-    WATCHLIST_PATH.write_text(_watchlist_text(codes), encoding="utf-8")
+    _write_watchlist_text(_watchlist_text(codes))
 
 
 def load_watchlist_file() -> list[str]:
@@ -1490,6 +1617,33 @@ def push_watchlist_to_github(codes: list[str], cfg: dict | None = None) -> tuple
         return False, f"GitHub 寫入例外：{exc}"
 
 
+def fetch_watchlist_raw(cfg: dict | None = None) -> str | None:
+    cfg = cfg or load_github_config()
+    path = cfg.get("path") or WATCHLIST_GITHUB_PATH
+    status, text, _sha = fetch_github_text(path, cfg)
+    if status == "ok" and text and text.strip():
+        return text
+    return None
+
+
+def load_watchlist_entries(cfg: dict | None = None) -> list[dict]:
+    """Remote persistent-data list, then the local cache, then 6217. Notes are kept."""
+    cfg = cfg or load_github_config()
+    remote = fetch_watchlist_raw(cfg)
+    if remote:
+        entries = parse_watchlist_entries(remote)
+        if entries:
+            _write_watchlist_text(format_watchlist(entries))
+            return entries
+    if WATCHLIST_PATH.exists():
+        local = parse_watchlist_entries(WATCHLIST_PATH.read_text(encoding="utf-8"))
+        if local:
+            return local
+    entries = [{"code": code, "note": "", "added": ""} for code in DEFAULT_WATCHLIST]
+    _write_watchlist_text(format_watchlist(entries))
+    return entries
+
+
 def load_watchlist_durable(cfg: dict | None = None) -> list[str]:
     """
     Permanent source of truth:
@@ -1497,34 +1651,44 @@ def load_watchlist_durable(cfg: dict | None = None) -> list[str]:
     2) local data/watchlist.txt (local/dev cache)
     3) default 6217
     """
+    return [entry["code"] for entry in load_watchlist_entries(cfg)]
+
+
+def save_watchlist_durable(
+    codes: list[str] | None = None,
+    cfg: dict | None = None,
+    text: str | None = None,
+) -> tuple[bool, str]:
+    """Save local cache + durable GitHub copy. Notes and added dates round-trip."""
     cfg = cfg or load_github_config()
-    remote = fetch_watchlist_from_github(cfg)
-    if remote:
-        save_watchlist_file(remote)  # refresh local cache
-        return remote
-
-    _ensure_data_dir()
-    if WATCHLIST_PATH.exists():
-        local = parse_watchlist(WATCHLIST_PATH.read_text(encoding="utf-8"))
-        if local:
-            return local
-
-    save_watchlist_file(DEFAULT_WATCHLIST)
-    return list(DEFAULT_WATCHLIST)
-
-
-def save_watchlist_durable(codes: list[str], cfg: dict | None = None) -> tuple[bool, str]:
-    """Save local cache + durable GitHub copy. Permanent until user removes codes."""
-    normalized = parse_watchlist("\n".join(codes))
-    if not normalized:
-        normalized = list(DEFAULT_WATCHLIST)
-    save_watchlist_file(normalized)
-    ok, info = push_watchlist_to_github(normalized, cfg=cfg)
+    if text is not None:
+        entries = parse_watchlist_entries(text)
+    else:
+        prior = {}
+        if WATCHLIST_PATH.exists():
+            for entry in parse_watchlist_entries(WATCHLIST_PATH.read_text(encoding="utf-8")):
+                prior[entry["code"]] = entry
+        entries = []
+        for code in parse_watchlist("\n".join(codes or [])):
+            old = prior.get(code, {})
+            entries.append(
+                {
+                    "code": code,
+                    "note": old.get("note", ""),
+                    "added": old.get("added", ""),
+                }
+            )
+    if not entries:
+        entries = [{"code": code, "note": "", "added": ""} for code in DEFAULT_WATCHLIST]
+    body = format_watchlist(entries)
+    _write_watchlist_text(body)
+    path = cfg.get("path") or WATCHLIST_GITHUB_PATH
+    ok, info = push_github_text(path, body, "chore: persist watchlist", cfg)
     if ok:
-        return True, f"已永久儲存 {len(normalized)} 檔（{info}）"
+        return True, f"已永久儲存 {len(entries)} 檔（{info}）"
     # Local-only fallback: warn clearly so Cloud overnight loss is visible.
     return False, (
-        f"本機已暫存 {len(normalized)} 檔，但尚未永久化：{info}。"
+        f"本機已暫存 {len(entries)} 檔，但尚未永久化：{info}。"
         "請在 Streamlit secrets / 環境變數加入 GITHUB_TOKEN（repo Contents 寫入權限）。"
     )
 
@@ -1619,3 +1783,815 @@ def is_trigger_alert(alert: dict) -> bool:
     if alert.get("entry") == "資料失敗":
         return True
     return False
+
+
+# ----- 收盤後翻身／紅旗。文案集中在這裡，方便改寫 -----
+# 門檻只服務這份收盤檢查，不改動進場三關。
+REASON_TEMPLATES = {
+    "revenue_yoy_on": "訊號：月營收年增率 {yoy}（{date}），代表生意比去年同月更大",
+    "revenue_yoy_off": "訊號未亮：月營收年增率 {yoy}（{date}），生意沒有比去年同月更大",
+    "revenue_yoy_na": "訊號：月營收年增率無資料",
+    "rev_decline_on": "紅旗：營收連 {n} 個月衰退（{detail}），代表生意在變小",
+    "rev_decline_off": "紅旗未出現：近月營收年增率沒有連續 2 個月衰退（{date}）",
+    "rev_decline_na": "紅旗：營收連月衰退無資料",
+    "reclaim_on": "訊號：收盤 {close} 站上月線 {ma}，且月線開始上彎（5 個交易日前 {ma_prev}，資料日 {date}），站回當天量能是 5 日均量的 {ratio} 倍，代表短線買方轉強",
+    "reclaim_off": "訊號未亮：收盤 {close}、月線 {ma}、5 日前月線 {ma_prev}、站回日量能 {ratio} 倍（{date}），還沒同時站上、上彎又帶量",
+    "reclaim_na": "訊號：站回月線無資料",
+    "chips_on": "訊號：外資或投信已連續 3 日買超（外資 {foreign}；投信 {trust}），融資餘額連續 3 日下降（{margin}）（{date}），代表籌碼從融資轉到法人",
+    "chips_off": "訊號未亮：外資或投信連三日買超{buy_txt}、融資餘額連三日下降{margin_txt}（{date}），兩項還沒有同時成立",
+    "chips_na": "訊號：法人買超或融資餘額無資料",
+    "fundamental_on": "訊號：最新一季 EPS {eps}（{date}）大於 0，毛利率由 {prev} 升到 {cur}，代表本季有賺錢且毛利變好",
+    "fundamental_off": "訊號未亮：最新一季 EPS {eps}、毛利率 {prev} → {cur}（{date}），還沒同時達到獲利與毛利回升",
+    "fundamental_na": "訊號：最新一季 EPS 或毛利率無資料",
+    "quarter_loss_on": "紅旗：最新一季 EPS {eps}（{date}），代表該季沒有賺錢",
+    "quarter_loss_off": "紅旗未出現：最新一季 EPS {eps}（{date}），不是虧損",
+    "quarter_loss_na": "紅旗：最新一季盈餘無資料",
+    "gm_drop_on": "紅旗：毛利率連 2 季下滑（{detail}），代表每賣出一塊錢留下的利潤在變少",
+    "gm_drop_off": "紅旗未出現：毛利率沒有連 2 季下滑（{detail}）",
+    "gm_drop_na": "紅旗：毛利率連續變化無資料",
+    "ma60_on": "訊號：收盤 {close} 站上季線 {ma}（{date}），代表中期趨勢仍在多方",
+    "ma60_off": "訊號未亮：收盤 {close} 在季線 {ma} 之下（{date}），代表中期趨勢還沒站穩",
+    "ma60_na": "訊號：季線無資料",
+    "conclusion_weak": "體質偏弱，不宜攤平，先觀察",
+    "conclusion_strengthening": "轉強跡象增加，可列入重點觀察",
+    "conclusion_mixed": "翻身訊號增加，但今天有新紅旗，先把原因看完再觀察",
+    "conclusion_quiet": "訊號與紅旗都不突出，維持觀察即可",
+    "conclusion_nodata": "資料不足，先看已公布的數字，暫不解讀方向",
+    "footer": "僅供研究參考，非投資建議",
+    "market_above_up": "0050 收盤 {close} 在月線 {ma} 之上，近 20 日 {chg}，代表大盤短線偏強",
+    "market_above_down": "0050 收盤 {close} 在月線 {ma} 之上，但近 20 日 {chg}，代表還在月線上、力道轉弱",
+    "market_below_down": "0050 收盤 {close} 在月線 {ma} 之下，近 20 日 {chg}，代表大盤短線偏弱",
+    "market_below_up": "0050 收盤 {close} 在月線 {ma} 之下，近 20 日 {chg}，代表仍在月線下、只是有反彈",
+    "market_flat": "0050 收盤 {close} 與月線 {ma} 相同，近 20 日 {chg}",
+    "market_na": "0050 月線或近 20 日漲跌無資料",
+}
+RESEARCH_FOOTER = REASON_TEMPLATES["footer"]
+
+_SIGNAL_SPEC = (
+    ("revenue_yoy", "月營收年增", "revenue_yoy_na"),
+    ("reclaim", "站回月線", "reclaim_na"),
+    ("chips", "籌碼回補", "chips_na"),
+    ("fundamental", "獲利毛利", "fundamental_na"),
+    ("ma60", "站上季線", "ma60_na"),
+)
+_RED_SPEC = (
+    ("rev_decline", "營收連衰", "rev_decline_na"),
+    ("quarter_loss", "單季虧損", "quarter_loss_na"),
+    ("gm_drop", "毛利連降", "gm_drop_na"),
+)
+
+
+def render_reason(template_id: str, **kwargs) -> str:
+    """Fill one sentence from REASON_TEMPLATES. Missing fields become 無資料."""
+    template = REASON_TEMPLATES[template_id]
+    safe = {key: ("無資料" if value is None else value) for key, value in kwargs.items()}
+
+    class _Blank(dict):
+        def __missing__(self, key):
+            return "無資料"
+
+    return template.format_map(_Blank(safe))
+
+
+def fmt_price(value) -> str:
+    v = float(value)
+    if abs(v - round(v)) < 0.005:
+        return str(int(round(v)))
+    return f"{v:.2f}"
+
+
+def fmt_pct_number(value) -> str:
+    """Signed percent for prose, e.g. +8%、−11%."""
+    if value is None or (isinstance(value, float) and np.isnan(value)):
+        return "無資料"
+    v = float(value)
+    if abs(v) < 0.05:
+        return "0%"
+    body = str(int(round(abs(v)))) if abs(v - round(v)) < 0.05 else f"{abs(v):.1f}"
+    return f"−{body}%" if v < 0 else f"+{body}%"
+
+
+def fmt_level_pct(value) -> str:
+    v = float(value)
+    if abs(v - round(v)) < 0.05:
+        return f"{int(round(v))}%"
+    return f"{v:.1f}%"
+
+
+def fmt_signed_number(value, digits: int = 1) -> str:
+    v = float(value)
+    if abs(v - round(v)) < 0.05:
+        body = str(int(round(abs(v))))
+    else:
+        body = f"{abs(v):.{digits}f}"
+    return f"−{body}" if v < 0 else body
+
+
+def fmt_multiple(value) -> str:
+    v = float(value)
+    if abs(v - round(v)) < 0.05:
+        return str(int(round(v)))
+    return f"{v:.1f}"
+
+
+def fmt_signed_int(value) -> str:
+    if value is None or (isinstance(value, float) and np.isnan(value)) or pd.isna(value):
+        return "無資料"
+    v = int(round(float(value)))
+    return f"−{abs(v):,}" if v < 0 else f"{v:,}"
+
+
+def _blank_item(item_id: str, name: str, na_key: str, *, red: bool) -> dict:
+    return {
+        "id": item_id,
+        "name": name,
+        "status": "無資料",
+        "passed": None,
+        "on": None,
+        "value": "無資料",
+        "date": "",
+        "reason": REASON_TEMPLATES[na_key],
+        "newly_on": False,
+        "newly_off": False,
+        "red": red,
+    }
+
+
+def _blank_turnaround() -> dict:
+    signals = [_blank_item(sid, name, key, red=False) for sid, name, key in _SIGNAL_SPEC]
+    reds = [_blank_item(sid, name, key, red=True) for sid, name, key in _RED_SPEC]
+    return _finalize_turnaround(signals, reds, "")
+
+
+def plain_conclusion(report: dict) -> str:
+    """規則結論，只描述觀察，不下買賣指令。"""
+    passed = int(report.get("passed") or 0)
+    red = int(report.get("red_count") or 0)
+    new_red = int(report.get("new_red_count") or 0)
+    known_s = int(report.get("known_signals") or 0)
+    known_r = int(report.get("known_reds") or 0)
+    if known_s == 0 and known_r == 0:
+        return REASON_TEMPLATES["conclusion_nodata"]
+    if passed >= 3 and new_red == 0:
+        return REASON_TEMPLATES["conclusion_strengthening"]
+    if red > passed:
+        return REASON_TEMPLATES["conclusion_weak"]
+    if passed >= 3 and new_red > 0:
+        return REASON_TEMPLATES["conclusion_mixed"]
+    return REASON_TEMPLATES["conclusion_quiet"]
+
+
+def _finalize_turnaround(signals: list[dict], reds: list[dict], data_date: str) -> dict:
+    passed = sum(1 for item in signals if item.get("passed") is True)
+    red_count = sum(1 for item in reds if item.get("on") is True)
+    report = {
+        "signals": signals,
+        "red_flags": reds,
+        "passed": passed,
+        "red_count": red_count,
+        "new_red_count": 0,
+        "known_signals": sum(1 for item in signals if item.get("passed") is not None),
+        "known_reds": sum(1 for item in reds if item.get("on") is not None),
+        "data_date": data_date or "",
+        "summary": f"翻身訊號 {passed}/5、紅旗 {red_count}",
+    }
+    report["conclusion"] = plain_conclusion(report)
+    return report
+
+
+def _ymd(value) -> str:
+    if value is None or value == "":
+        return ""
+    ts = pd.to_datetime(value, errors="coerce")
+    if pd.isna(ts):
+        return str(value)
+    return pd.Timestamp(ts).strftime("%Y-%m-%d")
+
+
+def _month_label(value) -> str:
+    ts = pd.to_datetime(value, errors="coerce")
+    if pd.isna(ts):
+        return str(value)
+    return f"{int(ts.month)} 月"
+
+
+def _num(value):
+    try:
+        if value is None or pd.isna(value):
+            return None
+    except TypeError:
+        return None
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    if np.isnan(out):
+        return None
+    return out
+
+
+def _as_frame(obj) -> pd.DataFrame:
+    if isinstance(obj, pd.DataFrame):
+        return obj
+    return pd.DataFrame()
+
+
+def _revenue_table(df: pd.DataFrame) -> pd.DataFrame | None:
+    frame = _as_frame(df)
+    if frame.empty or "date" not in frame.columns:
+        return None
+    work = frame.copy()
+    work["date"] = pd.to_datetime(work["date"], errors="coerce")
+    work = work.dropna(subset=["date"]).sort_values("date")
+    if work.empty:
+        return None
+    if "revenue_year" in work.columns:
+        work["yoy"] = pd.to_numeric(work["revenue_year"], errors="coerce")
+    else:
+        work["yoy"] = np.nan
+    if work["yoy"].isna().all() and "revenue" in work.columns:
+        revenue = pd.to_numeric(work["revenue"], errors="coerce")
+        dates = work["date"].tolist()
+        values = revenue.tolist()
+        yoy = []
+        for i, (day, rev) in enumerate(zip(dates, values)):
+            prev = None
+            for j in range(i):
+                if dates[j].year == day.year - 1 and dates[j].month == day.month:
+                    prev = values[j]
+            if prev is None or prev == 0 or pd.isna(prev) or pd.isna(rev):
+                yoy.append(np.nan)
+            else:
+                yoy.append((float(rev) - float(prev)) / abs(float(prev)) * 100)
+        work["yoy"] = yoy
+    return work
+
+
+def _statement_table(df: pd.DataFrame) -> pd.DataFrame | None:
+    frame = _as_frame(df)
+    if frame.empty or "date" not in frame.columns:
+        return None
+    work = frame.copy()
+    work["date"] = pd.to_datetime(work["date"], errors="coerce")
+    work = work.dropna(subset=["date"])
+    if work.empty or "value" not in work.columns:
+        return None
+
+    def _kind(row) -> str:
+        type_name = str(row["type"]) if "type" in row and pd.notna(row["type"]) else ""
+        origin = str(row["origin_name"]) if "origin_name" in row and pd.notna(row["origin_name"]) else ""
+        if type_name in ("EPS", "EarningsPerShare") or "每股盈餘" in origin:
+            return "eps_diluted" if "稀釋" in origin else "eps"
+        if type_name in ("Revenue", "OperatingRevenue") or origin in ("營業收入", "營業收入合計", "收入"):
+            return "revenue"
+        if "營業收入" in origin and "成長" not in origin and "率" not in origin:
+            return "revenue"
+        if type_name == "GrossProfit" or origin == "營業毛利":
+            return "gross"
+        return ""
+
+    work["kind"] = work.apply(_kind, axis=1)
+    work["value"] = pd.to_numeric(work["value"], errors="coerce")
+    rows = []
+    for day, grp in work.groupby("date"):
+        rec = {"date": day}
+        for kind in ("eps", "revenue", "gross"):
+            sub = grp[grp["kind"] == kind]
+            if sub.empty and kind == "eps":
+                sub = grp[grp["kind"] == "eps_diluted"]
+            if not sub.empty and pd.notna(sub["value"].iloc[-1]):
+                rec[kind] = float(sub["value"].iloc[-1])
+        if len(rec) > 1:
+            rows.append(rec)
+    if not rows:
+        return None
+    return pd.DataFrame(rows).sort_values("date").reset_index(drop=True)
+
+
+def _mark(item: dict, status: str, value: str, date: str, reason: str, *, red: bool) -> dict:
+    item = dict(item)
+    item["status"] = status
+    item["value"] = value
+    item["date"] = date
+    item["reason"] = reason
+    if red:
+        item["on"] = True if status == "出現" else False if status == "未出現" else None
+        item["passed"] = None
+    else:
+        item["passed"] = True if status == "過" else False if status == "未過" else None
+        item["on"] = None
+    return item
+
+
+def _eval_revenue(revenue) -> tuple[dict, dict]:
+    signal = _blank_item("revenue_yoy", "月營收年增", "revenue_yoy_na", red=False)
+    flag = _blank_item("rev_decline", "營收連衰", "rev_decline_na", red=True)
+    table = _revenue_table(revenue)
+    if table is None or table["yoy"].dropna().empty:
+        return signal, flag
+    known = table.dropna(subset=["yoy"])
+    latest = known.iloc[-1]
+    yoy = float(latest["yoy"])
+    day = _ymd(latest["date"])
+    yoy_txt = fmt_pct_number(yoy)
+    if yoy > 0:
+        signal = _mark(
+            signal,
+            "過",
+            yoy_txt,
+            day,
+            render_reason("revenue_yoy_on", yoy=yoy_txt, date=day),
+            red=False,
+        )
+    else:
+        signal = _mark(
+            signal,
+            "未過",
+            yoy_txt,
+            day,
+            render_reason("revenue_yoy_off", yoy=yoy_txt, date=day),
+            red=False,
+        )
+    streak = []
+    for _, row in known.iloc[::-1].iterrows():
+        if float(row["yoy"]) < 0:
+            streak.append(row)
+        else:
+            break
+    streak = list(reversed(streak))
+    if len(streak) >= 2:
+        detail = "、".join(
+            f"{_month_label(row['date'])} {fmt_pct_number(float(row['yoy']))}" for row in streak
+        )
+        flag = _mark(
+            flag,
+            "出現",
+            f"連{len(streak)}月",
+            day,
+            render_reason("rev_decline_on", n=len(streak), detail=detail),
+            red=True,
+        )
+    else:
+        flag = _mark(
+            flag,
+            "未出現",
+            "未連續衰退",
+            day,
+            render_reason("rev_decline_off", date=day),
+            red=True,
+        )
+    return signal, flag
+
+
+def _last3_text(panel: pd.DataFrame, column: str) -> str:
+    if column not in panel.columns or len(panel) < 3:
+        return "無資料"
+    values = [_num(v) for v in panel[column].iloc[-3:].tolist()]
+    return "、".join(fmt_signed_int(v) if v is not None else "無資料" for v in values)
+
+
+def _eval_price(panel) -> tuple[dict, dict, dict, str]:
+    reclaim = _blank_item("reclaim", "站回月線", "reclaim_na", red=False)
+    chips = _blank_item("chips", "籌碼回補", "chips_na", red=False)
+    ma60 = _blank_item("ma60", "站上季線", "ma60_na", red=False)
+    frame = _as_frame(panel)
+    data_date = ""
+    if frame.empty or "close" not in frame.columns:
+        return reclaim, chips, ma60, data_date
+    work = frame.copy()
+    if "date" in work.columns:
+        data_date = _ymd(work["date"].iloc[-1])
+    close = pd.to_numeric(work["close"], errors="coerce")
+    if close.dropna().empty:
+        return reclaim, chips, ma60, data_date
+    last_close = _num(close.iloc[-1])
+
+    ma = pd.to_numeric(work["20MA"], errors="coerce") if "20MA" in work.columns else close.rolling(20).mean()
+    last_ma = _num(ma.iloc[-1]) if len(ma) else None
+    ma_prev = _num(ma.iloc[-6]) if len(ma) >= 6 else None
+    if last_close is not None and last_ma is not None and ma_prev is not None:
+        above = close > ma
+        currently_above = bool(above.iloc[-1])
+        ratio = None
+        if "vol_ratio" in work.columns:
+            if currently_above:
+                idx = len(work) - 1
+                while idx > 0 and bool(above.iloc[idx - 1]):
+                    idx -= 1
+                ratio = _num(work["vol_ratio"].iloc[idx])
+            else:
+                ratio = _num(work["vol_ratio"].iloc[-1])
+        # 站上月線卻沒有站回日量能時無法判斷；在月線下則直接未過。
+        if not (currently_above and ratio is None):
+            ok = bool(
+                currently_above
+                and last_close > last_ma
+                and last_ma > ma_prev
+                and ratio is not None
+                and ratio >= 1.5
+            )
+            fields = {
+                "close": fmt_price(last_close),
+                "ma": fmt_price(last_ma),
+                "ma_prev": fmt_price(ma_prev),
+                "ratio": fmt_multiple(ratio) if ratio is not None else "無資料",
+                "date": data_date or "無資料",
+            }
+            value = f"收盤 {fields['close']}／月線 {fields['ma']}／量 {fields['ratio']} 倍"
+            reclaim = _mark(
+                reclaim,
+                "過" if ok else "未過",
+                value,
+                data_date,
+                render_reason("reclaim_on" if ok else "reclaim_off", **fields),
+                red=False,
+            )
+
+    if "gate1" in work.columns and "gate2" in work.columns:
+        g1 = _num(work["gate1"].iloc[-1])
+        g2 = _num(work["gate2"].iloc[-1])
+        if g1 is not None and g2 is not None:
+            ok = g1 == 1 and g2 == 1
+            day = data_date or "無資料"
+            if ok:
+                chips = _mark(
+                    chips,
+                    "過",
+                    "法人連買且融資連減",
+                    data_date,
+                    render_reason(
+                        "chips_on",
+                        foreign=_last3_text(work, "foreign_net"),
+                        trust=_last3_text(work, "trust_net"),
+                        margin=_last3_text(work, "margin_change"),
+                        date=day,
+                    ),
+                    red=False,
+                )
+            else:
+                chips = _mark(
+                    chips,
+                    "未過",
+                    "尚未同時成立",
+                    data_date,
+                    render_reason(
+                        "chips_off",
+                        buy_txt="已成立" if g2 == 1 else "未成立",
+                        margin_txt="已成立" if g1 == 1 else "未成立",
+                        date=day,
+                    ),
+                    red=False,
+                )
+
+    ma60_series = close.rolling(60).mean()
+    last_ma60 = _num(ma60_series.iloc[-1]) if len(ma60_series) else None
+    if last_close is not None and last_ma60 is not None:
+        ok = last_close > last_ma60
+        fields = {
+            "close": fmt_price(last_close),
+            "ma": fmt_price(last_ma60),
+            "date": data_date or "無資料",
+        }
+        ma60 = _mark(
+            ma60,
+            "過" if ok else "未過",
+            f"收盤 {fields['close']}／季線 {fields['ma']}",
+            data_date,
+            render_reason("ma60_on" if ok else "ma60_off", **fields),
+            red=False,
+        )
+    return reclaim, chips, ma60, data_date
+
+
+def _gross_margins(table: pd.DataFrame) -> list[tuple]:
+    points = []
+    for _, row in table.iterrows():
+        rev = _num(row["revenue"]) if "revenue" in row else None
+        gross = _num(row["gross"]) if "gross" in row else None
+        if rev is None or gross is None or rev == 0:
+            continue
+        points.append((row["date"], gross / rev * 100))
+    return points
+
+
+def _eval_financials(financials) -> tuple[dict, dict, dict]:
+    signal = _blank_item("fundamental", "獲利毛利", "fundamental_na", red=False)
+    loss = _blank_item("quarter_loss", "單季虧損", "quarter_loss_na", red=True)
+    drop = _blank_item("gm_drop", "毛利連降", "gm_drop_na", red=True)
+    table = _statement_table(financials)
+    if table is None:
+        return signal, loss, drop
+    eps_rows = table.dropna(subset=["eps"]) if "eps" in table.columns else table.iloc[0:0]
+    margins = _gross_margins(table)
+    latest_eps = None
+    eps_day = ""
+    if not eps_rows.empty:
+        latest_eps = float(eps_rows.iloc[-1]["eps"])
+        eps_day = _ymd(eps_rows.iloc[-1]["date"])
+        if latest_eps < 0:
+            loss = _mark(
+                loss,
+                "出現",
+                f"EPS {fmt_signed_number(latest_eps)}",
+                eps_day,
+                render_reason("quarter_loss_on", eps=fmt_signed_number(latest_eps), date=eps_day),
+                red=True,
+            )
+        else:
+            loss = _mark(
+                loss,
+                "未出現",
+                f"EPS {fmt_signed_number(latest_eps)}",
+                eps_day,
+                render_reason("quarter_loss_off", eps=fmt_signed_number(latest_eps), date=eps_day),
+                red=True,
+            )
+    if len(margins) >= 3:
+        last3 = margins[-3:]
+        down = last3[2][1] < last3[1][1] and last3[1][1] < last3[0][1]
+        detail = "、".join(f"{_ymd(day)} {fmt_level_pct(gm)}" for day, gm in last3)
+        drop = _mark(
+            drop,
+            "出現" if down else "未出現",
+            detail,
+            _ymd(last3[-1][0]),
+            render_reason("gm_drop_on" if down else "gm_drop_off", detail=detail),
+            red=True,
+        )
+    if latest_eps is not None and len(margins) >= 2:
+        prev_gm = margins[-2][1]
+        cur_gm = margins[-1][1]
+        day = _ymd(margins[-1][0]) or eps_day
+        ok = latest_eps > 0 and cur_gm > prev_gm
+        fields = {
+            "eps": fmt_signed_number(latest_eps),
+            "prev": fmt_level_pct(prev_gm),
+            "cur": fmt_level_pct(cur_gm),
+            "date": day or "無資料",
+        }
+        signal = _mark(
+            signal,
+            "過" if ok else "未過",
+            f"EPS {fields['eps']}／毛利率 {fields['prev']}→{fields['cur']}",
+            day,
+            render_reason("fundamental_on" if ok else "fundamental_off", **fields),
+            red=False,
+        )
+    return signal, loss, drop
+
+
+def assess_turnaround(panel, revenue, financials) -> dict:
+    """Five turnaround signals and three red flags. Missing inputs become 無資料."""
+    try:
+        rev_sig, rev_flag = _eval_revenue(revenue)
+        reclaim, chips, ma60, data_date = _eval_price(panel)
+        fund, loss, gm = _eval_financials(financials)
+        if not data_date:
+            data_date = rev_sig.get("date") or fund.get("date") or ""
+        return _finalize_turnaround(
+            [rev_sig, reclaim, chips, fund, ma60],
+            [rev_flag, loss, gm],
+            data_date,
+        )
+    except Exception:
+        return _blank_turnaround()
+
+
+def apply_turnaround_changes(report: dict, baseline: dict | None) -> dict:
+    """Mark signals and red flags that flipped against the previous saved day."""
+    has_base = isinstance(baseline, dict) and bool(baseline.get("date"))
+    base_sig = (baseline or {}).get("signals") or {} if has_base else {}
+    base_red = (baseline or {}).get("red_flags") or {} if has_base else {}
+    for item in report.get("signals") or []:
+        current = item.get("passed") is True
+        previous = bool(base_sig.get(item["id"])) if has_base else False
+        item["newly_on"] = bool(has_base and current and not previous)
+        item["newly_off"] = bool(has_base and previous and not current)
+    for item in report.get("red_flags") or []:
+        current = item.get("on") is True
+        previous = bool(base_red.get(item["id"])) if has_base else False
+        item["newly_on"] = bool(has_base and current and not previous)
+        item["newly_off"] = bool(has_base and previous and not current)
+    report["new_red_count"] = sum(1 for item in report.get("red_flags") or [] if item.get("newly_on"))
+    report["conclusion"] = plain_conclusion(report)
+    return report
+
+
+def turnaround_baseline(state: dict | None, stock_id: str, data_date: str) -> dict | None:
+    """Yesterday's snapshot. A same-day retry keeps the prior day, not today's rewrite."""
+    state = state or {}
+    current = (state.get("turnaround") or {}).get(stock_id)
+    previous = (state.get("turnaround_prev") or {}).get(stock_id)
+    if current and current.get("date") == data_date:
+        return previous
+    if current and current.get("date") != data_date:
+        return current
+    return previous
+
+
+def store_turnaround_snapshot(state: dict, stock_id: str, data_date: str, report: dict) -> None:
+    current = (state.get("turnaround") or {}).get(stock_id)
+    if current and current.get("date") and current.get("date") != data_date:
+        state.setdefault("turnaround_prev", {})[stock_id] = {
+            "date": current.get("date"),
+            "signals": dict(current.get("signals") or {}),
+            "red_flags": dict(current.get("red_flags") or {}),
+        }
+    state.setdefault("turnaround", {})[stock_id] = {
+        "date": data_date,
+        "signals": {item["id"]: item.get("passed") is True for item in report.get("signals") or []},
+        "red_flags": {item["id"]: item.get("on") is True for item in report.get("red_flags") or []},
+    }
+
+
+def _pct_change(new, old) -> float | None:
+    new_v = _num(new)
+    old_v = _num(old)
+    if new_v is None or old_v is None or old_v == 0:
+        return None
+    return (new_v / old_v - 1) * 100
+
+
+def return_today(panel) -> float | None:
+    frame = _as_frame(panel)
+    if frame.empty or "close" not in frame.columns or len(frame) < 2:
+        return None
+    return _pct_change(frame["close"].iloc[-1], frame["close"].iloc[-2])
+
+
+def return_since(panel, added: str) -> float | None:
+    frame = _as_frame(panel)
+    if not added or frame.empty or "close" not in frame.columns or "date" not in frame.columns:
+        return None
+    dates = pd.to_datetime(frame["date"], errors="coerce")
+    added_ts = pd.to_datetime(added, errors="coerce")
+    if pd.isna(added_ts):
+        return None
+    mask = dates >= added_ts
+    if not bool(mask.any()):
+        return None
+    return _pct_change(frame["close"].iloc[-1], frame.loc[mask, "close"].iloc[0])
+
+
+def market_state_sentence(price) -> str:
+    frame = _as_frame(price)
+    if frame.empty or "close" not in frame.columns:
+        return REASON_TEMPLATES["market_na"]
+    close = pd.to_numeric(frame["close"], errors="coerce")
+    if "20MA" in frame.columns:
+        ma = pd.to_numeric(frame["20MA"], errors="coerce")
+    else:
+        ma = close.rolling(20).mean()
+    if (
+        len(close) < 21
+        or pd.isna(close.iloc[-1])
+        or pd.isna(ma.iloc[-1])
+        or pd.isna(close.iloc[-21])
+        or float(close.iloc[-21]) == 0
+    ):
+        return REASON_TEMPLATES["market_na"]
+    last = float(close.iloc[-1])
+    ma_v = float(ma.iloc[-1])
+    chg = (last / float(close.iloc[-21]) - 1) * 100
+    fields = {"close": fmt_price(last), "ma": fmt_price(ma_v), "chg": fmt_pct_number(chg)}
+    if abs(last - ma_v) < 1e-9:
+        key = "market_flat"
+    elif last > ma_v and chg >= 0:
+        key = "market_above_up"
+    elif last > ma_v:
+        key = "market_above_down"
+    elif chg < 0:
+        key = "market_below_down"
+    else:
+        key = "market_below_up"
+    return render_reason(key, **fields)
+
+
+def control_group_sentence(rows: list[dict]) -> str:
+    def _avg(values):
+        nums = [v for v in values if _num(v) is not None]
+        if not nums:
+            return None
+        return float(sum(nums) / len(nums))
+
+    def _side(tag: str, label: str) -> str:
+        matched = [row for row in rows or [] if tag in str(row.get("note") or "")]
+        if not matched:
+            return f"{label}尚未標記"
+        day = _avg([row.get("day_pct") for row in matched])
+        since = _avg([row.get("since_pct") for row in matched])
+        day_txt = "無資料" if day is None else fmt_pct_number(day)
+        since_txt = "無資料" if since is None else fmt_pct_number(since)
+        return f"{label}平均今日 {day_txt}、自加入 {since_txt}"
+
+    bull = _side("對照組：看好", "看好")
+    bear = _side("對照組：不看好", "不看好")
+    return f"對照組：{bull}；{bear}"
+
+
+def _light_count(lights: dict, long_name: str, short_name: str) -> int:
+    if long_name in lights:
+        return int(lights[long_name])
+    if short_name in lights:
+        return int(lights[short_name])
+    return 0
+
+
+def format_daily_overview(market: str, lights: dict, reports: dict, control: str) -> str:
+    new_on = []
+    new_red = []
+    for stock_id, report in (reports or {}).items():
+        for item in report.get("signals") or []:
+            if item.get("newly_on"):
+                new_on.append(f"{stock_id} {item['name']}")
+        for item in report.get("red_flags") or []:
+            if item.get("newly_on"):
+                new_red.append(f"{stock_id} {item['name']}")
+    if not new_on and not new_red:
+        change = "今日沒有新亮的翻身訊號，也沒有新紅旗"
+    else:
+        change = (
+            f"今日新亮：{'、'.join(new_on) if new_on else '無'}"
+            f"；新紅旗：{'、'.join(new_red) if new_red else '無'}"
+        )
+    lights = lights or {}
+    light_line = (
+        "燈號：綠 "
+        f"{_light_count(lights, '綠燈', '綠')}、黃 {_light_count(lights, '黃燈', '黃')}"
+        f"、紅 {_light_count(lights, '紅燈', '紅')}"
+        f"、僅觀察 {_light_count(lights, '僅觀察', '僅觀察')}"
+        f"、資料失敗 {_light_count(lights, '資料失敗', '失敗')}"
+    )
+    return "\n".join(["【今日總覽】", market, light_line, change, control])
+
+
+def _change_prefix(item: dict) -> str:
+    reason = item.get("reason") or ""
+    if item.get("newly_on") and item.get("red"):
+        return f"今日新紅旗｜{reason}"
+    if item.get("newly_on"):
+        return f"今日新亮｜{reason}"
+    if item.get("newly_off"):
+        return f"今日變化｜{reason}"
+    return reason
+
+
+def _new_suffix(report: dict) -> str:
+    names = [item["name"] for item in report.get("signals") or [] if item.get("newly_on")]
+    reds = [item["name"] for item in report.get("red_flags") or [] if item.get("newly_on")]
+    parts = []
+    if names:
+        parts.append("新亮：" + "、".join(names))
+    if reds:
+        parts.append("新紅旗：" + "、".join(reds))
+    return ("｜" + "｜".join(parts)) if parts else ""
+
+
+def format_ticker_block(stock_id: str, report: dict, alert: dict | None = None, note: str = "", full: bool = False) -> str:
+    """Push keeps reasons that are on or changed. The app passes full=True."""
+    alert = alert or {}
+    day = alert.get("date") or report.get("data_date") or "—"
+    entry = alert.get("entry") or "—"
+    exit_label = alert.get("exit") or "—"
+    head = f"{stock_id} {note}".strip()
+    lines = [
+        f"{head}｜資料日 {day}｜進場{entry}｜{exit_label}",
+        f"{report.get('summary', '翻身訊號 0/5、紅旗 0')}{_new_suffix(report)}",
+    ]
+    for item in report.get("signals") or []:
+        show = full or item.get("passed") is True or item.get("newly_on") or item.get("newly_off")
+        if show:
+            lines.append(_change_prefix(item))
+    for item in report.get("red_flags") or []:
+        show = full or item.get("on") is True or item.get("newly_on") or item.get("newly_off")
+        if show:
+            lines.append(_change_prefix(item))
+    lines.append(f"白話結論：{report.get('conclusion') or ''}")
+    return "\n".join(lines)
+
+
+def format_close_report(overview: str, blocks: list[str], now: datetime | None = None) -> str:
+    stamp = (now or datetime.now()).strftime("%Y-%m-%d %H:%M")
+    parts = [f"【收盤後分析】{stamp}", "", overview, ""]
+    if blocks:
+        parts.append("\n\n".join(blocks))
+        parts.append("")
+    parts.append(RESEARCH_FOOTER)
+    return "\n".join(parts)
+
+
+def format_close_html(text: str, app_url: str = "") -> str:
+    body = _html_escape(text)
+    parts = [
+        "<div style='font-family:Arial,sans-serif;font-size:14px;line-height:1.5'>"
+        f"<pre style='font-family:Consolas,monospace;white-space:pre-wrap;margin:0 0 16px 0'>{body}</pre>"
+    ]
+    if app_url:
+        parts.append(
+            f"<p style='margin:0'>"
+            f"<a href=\"{_html_escape(app_url)}\" "
+            f"style=\"color:#1a73e8;font-size:16px;font-weight:700;text-decoration:underline\">"
+            f"觀看完整數據</a></p>"
+        )
+    parts.append("</div>")
+    return "".join(parts)
