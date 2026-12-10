@@ -21,7 +21,77 @@ DEFAULT_WATCHLIST = ["6217"]
 # Separate branch so Streamlit Cloud (tracking main) does not redeploy on every save.
 WATCHLIST_GITHUB_BRANCH = "persistent-data"
 WATCHLIST_GITHUB_PATH = "data/watchlist.txt"
+POSITIONS_GITHUB_PATH = "data/positions.json"
+NOTIFY_STATE_GITHUB_PATH = "data/notify_state.json"
 DEFAULT_GITHUB_REPO = "pochang529/Quant_Agent"
+# Completed same-gate samples below this are too thin for a stable peer read.
+MIN_PEER_SAMPLES = 5
+# Taiwan cash-equity costs. These are not strategy thresholds.
+FEE_RATE = 0.001425  # 手續費 0.1425%，買賣各計一次
+SELL_TAX_RATE = 0.003  # 證券交易稅 0.3%，僅賣出
+
+# Weekday closes from the TWSE holiday schedule (weekends are already excluded).
+# 2025–2027：證交所市場開休市日期。含「僅結算、不交易」與補假。
+TW_MARKET_HOLIDAYS = frozenset(
+    {
+        "2025-01-01",
+        "2025-01-23",
+        "2025-01-24",
+        "2025-01-27",
+        "2025-01-28",
+        "2025-01-29",
+        "2025-01-30",
+        "2025-01-31",
+        "2025-02-28",
+        "2025-04-03",
+        "2025-04-04",
+        "2025-05-01",
+        "2025-05-30",
+        "2025-09-29",
+        "2025-10-06",
+        "2025-10-10",
+        "2025-10-24",
+        "2025-12-25",
+        "2026-01-01",
+        "2026-02-12",
+        "2026-02-13",
+        "2026-02-16",
+        "2026-02-17",
+        "2026-02-18",
+        "2026-02-19",
+        "2026-02-20",
+        "2026-02-27",
+        "2026-04-03",
+        "2026-04-06",
+        "2026-05-01",
+        "2026-06-19",
+        "2026-09-25",
+        "2026-09-28",
+        "2026-10-09",
+        "2026-10-26",
+        "2026-12-25",
+        "2027-01-01",
+        "2027-02-02",
+        "2027-02-03",
+        "2027-02-04",
+        "2027-02-05",
+        "2027-02-08",
+        "2027-02-09",
+        "2027-02-10",
+        "2027-03-01",
+        "2027-04-05",
+        "2027-04-06",
+        "2027-04-30",
+        "2027-06-09",
+        "2027-09-15",
+        "2027-09-28",
+        "2027-10-11",
+        "2027-10-25",
+        "2027-12-24",
+        "2027-12-31",
+    }
+)
+_TRADING_DATE_CACHE: dict[tuple[str, str], set[str]] = {}
 
 
 def fmt_num(x, digits=2):
@@ -52,28 +122,91 @@ def conversion_rate(flags: pd.Series, target: pd.Series, window: int) -> tuple[i
     return hits, len(idx)
 
 
+def _empty_fetch(message: str) -> pd.DataFrame:
+    df = pd.DataFrame()
+    df.attrs["fetch_error"] = message
+    return df
+
+
+def _redact_secret(text: str, secret: str) -> str:
+    if secret and secret in text:
+        return text.replace(secret, "***")
+    return text
+
+
 def fetch_data(dataset, data_id, start, end, token):
+    """Return a DataFrame. Failures are empty frames with attrs['fetch_error'] set."""
+    label = f"{dataset}/{data_id or '-'}"
     if not token:
-        return pd.DataFrame()
+        return _empty_fetch(f"{label}：缺少 FinMind token")
     url = "https://api.finmindtrade.com/api/v4/data"
     params = {
         "dataset": dataset,
-        "data_id": data_id,
         "start_date": start,
         "end_date": end,
         "token": token,
     }
+    # Trading-date and other reference sets reject or ignore an empty data_id.
+    if data_id:
+        params["data_id"] = data_id
     try:
-        resp = requests.get(url, params=params, timeout=60).json()
+        response = requests.get(url, params=params, timeout=60)
+    except Exception as exc:
+        detail = _redact_secret(str(exc), token)
+        return _empty_fetch(f"{label} 連線失敗：{detail}")
+    try:
+        resp = response.json()
     except Exception:
-        return pd.DataFrame()
-    if resp.get("msg") == "success":
-        return pd.DataFrame(resp.get("data", []))
-    return pd.DataFrame()
+        snippet = _redact_secret((response.text or "")[:180], token)
+        return _empty_fetch(f"{label} HTTP {response.status_code}：回應不是 JSON（{snippet}）")
+    if response.status_code >= 400 or resp.get("msg") != "success":
+        detail = resp.get("msg") or resp.get("message") or str(resp)[:180]
+        detail = _redact_secret(str(detail), token)
+        return _empty_fetch(f"{label} HTTP {response.status_code}：{detail}")
+    return pd.DataFrame(resp.get("data") or [])
+
+
+def _fetch_error(df: pd.DataFrame) -> str | None:
+    err = df.attrs.get("fetch_error")
+    return str(err) if err else None
 
 
 def fetch_disposition(stock, start, end, token):
     return fetch_data("TaiwanStockDispositionSecuritiesPeriod", stock, start, end, token)
+
+
+def margin_balance_change(margin: pd.DataFrame) -> pd.Series:
+    """當日融資餘額變動，對齊券商顯示的餘額增減。
+
+    優先使用 今日餘額 − 昨日餘額（已含現金償還與其他餘額調整）。
+    缺餘額時改以 融資買進 − 融資賣出 − 現金償還。
+    連三日減少／連增的門檻不變，只修正變動的定義。
+    """
+    idx = margin.index
+
+    def num(col: str, default: float = np.nan) -> pd.Series:
+        if col not in margin.columns:
+            return pd.Series(default, index=idx, dtype="float64")
+        return pd.to_numeric(margin[col], errors="coerce")
+
+    buy = num("MarginPurchaseBuy")
+    sell = num("MarginPurchaseSell")
+    if "MarginPurchaseCashRepayment" in margin.columns:
+        cash = num("MarginPurchaseCashRepayment").fillna(0.0)
+    else:
+        cash = pd.Series(0.0, index=idx, dtype="float64")
+    formula = buy - sell - cash
+
+    has_balance = (
+        "MarginPurchaseTodayBalance" in margin.columns
+        and "MarginPurchaseYesterdayBalance" in margin.columns
+    )
+    if not has_balance:
+        return formula
+    today = num("MarginPurchaseTodayBalance")
+    yesterday = num("MarginPurchaseYesterdayBalance")
+    balance = today - yesterday
+    return balance.where(today.notna() & yesterday.notna(), formula)
 
 
 def build_panel(df_price, df_inst, df_margin):
@@ -118,7 +251,7 @@ def build_panel(df_price, df_inst, df_margin):
 
     margin = df_margin.copy()
     margin["date"] = pd.to_datetime(margin["date"])
-    margin["margin_change"] = margin["MarginPurchaseBuy"] - margin["MarginPurchaseSell"]
+    margin["margin_change"] = margin_balance_change(margin)
 
     panel = price.merge(foreign[["date", "foreign_net"]], on="date", how="left")
     panel = panel.merge(trust[["date", "trust_net"]], on="date", how="left")
@@ -260,17 +393,61 @@ def position_context(row: pd.Series, pass_count: int) -> dict:
     }
 
 
-def load_stock_bundle(sid, start_date, end_date, token):
+def load_price_history(sid, start_date, end_date, token) -> tuple[pd.DataFrame | None, list[str]]:
+    """Price and 20MA only. Used for the 0050 regime check, which must not require chips."""
+    df_price = fetch_data("TaiwanStockPrice", sid, start_date, end_date, token)
+    errors: list[str] = []
+    err = _fetch_error(df_price)
+    if err:
+        errors.append(err)
+    if df_price.empty or "close" not in df_price.columns or "date" not in df_price.columns:
+        if not errors:
+            errors.append(f"{sid} 無價格資料")
+        return None, errors
+    price = df_price.copy()
+    price["date"] = pd.to_datetime(price["date"])
+    price = price.sort_values("date").drop_duplicates("date")
+    price["close"] = pd.to_numeric(price["close"], errors="coerce")
+    price["20MA"] = price["close"].rolling(20).mean()
+    usable = price.dropna(subset=["close", "20MA"]).copy()
+    if usable.empty:
+        errors.append(f"{sid} 價格不足以計算 20MA")
+        return None, errors
+    return usable, errors
+
+
+def load_stock_bundle(sid, start_date, end_date, token) -> tuple[pd.DataFrame | None, list[str]]:
+    errors: list[str] = []
     df_price = fetch_data("TaiwanStockPrice", sid, start_date, end_date, token)
     df_inst = fetch_data("TaiwanStockInstitutionalInvestorsBuySell", sid, start_date, end_date, token)
     df_margin = fetch_data("TaiwanStockMarginPurchaseShortSale", sid, start_date, end_date, token)
-    if df_price.empty or df_inst.empty or df_margin.empty:
-        return None
-    panel = build_panel(df_price, df_inst, df_margin)
+    for frame in (df_price, df_inst, df_margin):
+        err = _fetch_error(frame)
+        if err:
+            errors.append(err)
+    missing = []
+    if df_price.empty:
+        missing.append("價格")
+    if df_inst.empty:
+        missing.append("法人買賣")
+    if df_margin.empty:
+        missing.append("融資融券")
+    if missing:
+        if not errors:
+            errors.append(f"{sid} 缺少{'、'.join(missing)}")
+        return None, errors
+    try:
+        panel = build_panel(df_price, df_inst, df_margin)
+    except Exception as exc:
+        errors.append(f"{sid} 運算失敗：{exc}")
+        return None, errors
     usable = panel.dropna(
         subset=["20MA", "5_Vol_MA", "margin_change", "foreign_net", "trust_net"]
     ).copy()
-    return usable if not usable.empty else None
+    if usable.empty:
+        errors.append(f"{sid} 有效交易日不足（均線或籌碼欄位為空）")
+        return None, errors
+    return usable, errors
 
 
 def disposition_status(sid, start_date, end_date, token, manual_flag=False):
@@ -320,42 +497,138 @@ def _ensure_data_dir():
     DATA_DIR.mkdir(parents=True, exist_ok=True)
 
 
-def load_positions() -> list[dict]:
+def _positions_text(positions: list[dict]) -> str:
+    return json.dumps({"positions": positions}, ensure_ascii=False, indent=2) + "\n"
+
+
+def _read_positions_local() -> list[dict]:
     _ensure_data_dir()
     if not POSITIONS_PATH.exists():
         return []
     try:
         raw = json.loads(POSITIONS_PATH.read_text(encoding="utf-8"))
-        return raw.get("positions", [])
+        items = raw.get("positions", [])
+        return items if isinstance(items, list) else []
     except Exception:
         return []
 
 
-def save_positions(positions: list[dict]):
+def _write_positions_local(positions: list[dict]):
     _ensure_data_dir()
-    POSITIONS_PATH.write_text(
-        json.dumps({"positions": positions}, ensure_ascii=False, indent=2),
-        encoding="utf-8",
+    POSITIONS_PATH.write_text(_positions_text(positions), encoding="utf-8")
+
+
+def _position_stamp(row: dict) -> str:
+    return str(row.get("updated_at") or row.get("closed_at") or row.get("created_at") or "")
+
+
+def _merge_positions(local: list[dict], remote: list[dict]) -> list[dict]:
+    """Union by id. A newer local stamp wins so a failed remote write is not dropped."""
+    merged: dict[str, dict] = {}
+    order: list[str] = []
+    for source in (remote, local):
+        for row in source:
+            pid = str(row.get("id") or "")
+            if not pid:
+                continue
+            if pid not in merged:
+                order.append(pid)
+                merged[pid] = row
+                continue
+            if _position_stamp(row) > _position_stamp(merged[pid]):
+                merged[pid] = row
+    return [merged[i] for i in order]
+
+
+def load_positions(cfg: dict | None = None, *, sync_remote: bool = True) -> tuple[list[dict], str]:
+    """
+    Positions follow the watchlist: GitHub persistent-data is the source of truth,
+    local data/positions.json is only a cache. Returns (positions, warning).
+    """
+    local = _read_positions_local()
+    if not sync_remote:
+        return local, ""
+    status, text, detail = fetch_github_text(POSITIONS_GITHUB_PATH, cfg)
+    if status == "error":
+        extra = f"：{detail}" if detail else ""
+        return local, f"讀取遠端持倉失敗，改用本機快取{extra}"
+    if status == "missing":
+        if local:
+            ok, info = push_github_text(
+                POSITIONS_GITHUB_PATH,
+                _positions_text(local),
+                "chore: persist positions",
+                cfg,
+            )
+            if ok:
+                return local, ""
+            return local, f"遠端尚無持倉檔，本機有資料但尚未永久化：{info}"
+        return [], ""
+    try:
+        raw = json.loads(text or "")
+        remote = raw.get("positions", [])
+        if not isinstance(remote, list):
+            remote = []
+    except Exception:
+        return local, "遠端持倉格式錯誤，改用本機快取"
+    merged = _merge_positions(local, remote)
+    _write_positions_local(merged)
+    remote_key = json.dumps(remote, ensure_ascii=False, sort_keys=True)
+    merged_key = json.dumps(merged, ensure_ascii=False, sort_keys=True)
+    if merged_key != remote_key:
+        ok, info = push_github_text(
+            POSITIONS_GITHUB_PATH,
+            _positions_text(merged),
+            "chore: persist positions",
+            cfg,
+        )
+        if not ok:
+            return merged, f"持倉已與本機合併，但尚未永久化：{info}"
+    return merged, ""
+
+
+def save_positions(positions: list[dict], cfg: dict | None = None) -> tuple[bool, str]:
+    _write_positions_local(positions)
+    ok, info = push_github_text(
+        POSITIONS_GITHUB_PATH,
+        _positions_text(positions),
+        "chore: persist positions",
+        cfg,
+    )
+    if ok:
+        return True, f"已永久儲存 {len(positions)} 筆持倉（{info}）"
+    return False, (
+        f"本機已暫存 {len(positions)} 筆持倉，但尚未永久化：{info}。"
+        "請在 Streamlit secrets / 環境變數加入 GITHUB_TOKEN（repo Contents 寫入權限）。"
     )
 
 
-def add_position(record: dict) -> dict:
-    positions = load_positions()
+def add_position(record: dict, cfg: dict | None = None) -> tuple[dict, bool, str]:
+    positions, _msg = load_positions(cfg)
     record = dict(record)
     record.setdefault("id", str(uuid.uuid4())[:8])
-    record.setdefault("created_at", datetime.now().isoformat(timespec="seconds"))
+    now = datetime.now().isoformat(timespec="seconds")
+    record.setdefault("created_at", now)
+    record["updated_at"] = now
     record.setdefault("status", "open")
     positions.append(record)
-    save_positions(positions)
-    return record
+    ok, info = save_positions(positions, cfg)
+    return record, ok, info
 
 
-def close_position(pos_id: str, exit_price: float | None = None, note: str = ""):
-    positions = load_positions()
+def close_position(
+    pos_id: str,
+    exit_price: float | None = None,
+    note: str = "",
+    cfg: dict | None = None,
+) -> tuple[bool, str]:
+    positions, _msg = load_positions(cfg)
+    now = datetime.now().isoformat(timespec="seconds")
     for p in positions:
         if p.get("id") == pos_id:
             p["status"] = "closed"
-            p["closed_at"] = datetime.now().isoformat(timespec="seconds")
+            p["closed_at"] = now
+            p["updated_at"] = now
             if exit_price is not None:
                 p["exit_price"] = exit_price
                 ep = float(p.get("entry_price") or 0)
@@ -363,7 +636,7 @@ def close_position(pos_id: str, exit_price: float | None = None, note: str = "")
                     p["realized_ret_pct"] = (exit_price / ep - 1) * 100
             if note:
                 p["close_note"] = note
-    save_positions(positions)
+    return save_positions(positions, cfg)
 
 
 def snapshot_from_row(stock_id: str, row: pd.Series, entry_price: float, lots: float, notes: str, factors: list[str]):
@@ -389,45 +662,89 @@ def snapshot_from_row(stock_id: str, row: pd.Series, entry_price: float, lots: f
 
 
 # ----- peer historical paths -----
+def _gate_flag(value) -> float:
+    try:
+        return 1.0 if float(value) == 1.0 else 0.0
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def find_peer_indices(
     hist: pd.DataFrame,
     pass_count: int,
     ma_gap_pct: float,
     gap_tol: float = 8.0,
     exclude_date=None,
+    gate1: float | None = None,
+    gate2: float | None = None,
+    gate3: float | None = None,
 ) -> np.ndarray:
-    """Same pass_count + ma_gap within tolerance; need room for forward days."""
-    mask = hist["pass_count"] == pass_count
+    """Same gate set (G1/G2/G3 each equal) plus MA-gap tolerance.
+
+    Matching only the number of gates passed treats G1+G2, G1+G3 and G2+G3 as
+    the same state. Pass gate1/gate2/gate3 to require the same three-gate set.
+    When any gate is omitted, fall back to pass_count (looser, for notices only).
+    """
+    if gate1 is not None and gate2 is not None and gate3 is not None:
+        mask = (
+            (hist["gate1"] == _gate_flag(gate1))
+            & (hist["gate2"] == _gate_flag(gate2))
+            & (hist["gate3"] == _gate_flag(gate3))
+        )
+    else:
+        mask = hist["pass_count"] == pass_count
     if ma_gap_pct is not None and not (isinstance(ma_gap_pct, float) and np.isnan(ma_gap_pct)):
-        mask &= (hist["ma_gap_pct"] - ma_gap_pct).abs() <= gap_tol
+        mask = mask & ((hist["ma_gap_pct"] - ma_gap_pct).abs() <= gap_tol)
     if exclude_date is not None:
-        mask &= hist["date"] != pd.Timestamp(exclude_date)
-    idx = np.flatnonzero(mask.to_numpy())
-    return idx
+        mask = mask & (hist["date"] != pd.Timestamp(exclude_date))
+    return np.flatnonzero(mask.to_numpy())
+
+
+def dedupe_clustered_triggers(peer_idx: np.ndarray) -> np.ndarray:
+    """Collapse consecutive qualifying bars into one event.
+
+    Overlapping forward windows from a multi-day streak are the same episode.
+    The event date is the first bar of each run.
+    """
+    if peer_idx is None or len(peer_idx) == 0:
+        return np.array([], dtype=int)
+    ordered = np.unique(np.sort(np.asarray(peer_idx, dtype=int)))
+    keep = [int(ordered[0])]
+    previous = int(ordered[0])
+    for raw in ordered[1:]:
+        current = int(raw)
+        if current > previous + 1:
+            keep.append(current)
+        previous = current
+    return np.asarray(keep, dtype=int)
 
 
 def peer_forward_paths(hist: pd.DataFrame, peer_idx: np.ndarray, horizon: int = 20) -> pd.DataFrame:
-    """Return long dataframe: day_offset, peer_id, ret_pct (from peer entry close)."""
-    closes = hist["close"].to_numpy()
+    """Long dataframe of forward returns from each event close.
+
+    Paths stop at the last available bar. They do not repeat the last return
+    out to `horizon`; horizon stats must drop those incomplete windows.
+    """
+    closes = hist["close"].to_numpy(dtype=float)
     rows = []
-    for j, i in enumerate(peer_idx):
-        if i + horizon >= len(closes):
-            # still take available
-            max_h = len(closes) - 1 - i
-            if max_h < 1:
-                continue
-            h = min(horizon, max_h)
-        else:
-            h = horizon
-        base = closes[i]
-        if base == 0 or np.isnan(base):
+    for j, raw_i in enumerate(peer_idx):
+        i = int(raw_i)
+        if i < 0 or i >= len(closes):
             continue
+        base = closes[i]
+        if not np.isfinite(base) or base == 0:
+            continue
+        max_h = len(closes) - 1 - i
+        h = min(int(horizon), max_h)
         for d in range(0, h + 1):
+            px = closes[i + d]
+            if not np.isfinite(px):
+                continue
             rows.append(
                 {
                     "peer_id": j,
                     "day": d,
-                    "ret_pct": (closes[i + d] / base - 1) * 100,
+                    "ret_pct": (px / base - 1) * 100,
                 }
             )
     return pd.DataFrame(rows)
@@ -462,22 +779,32 @@ def actual_path_from_entry(hist: pd.DataFrame, entry_date: str, entry_price: flo
 
 
 def peer_stats_at_horizon(path_df: pd.DataFrame, horizon: int) -> dict:
-    if path_df.empty:
-        return {"n": 0}
-    # last available ret per peer at or before horizon
-    last = (
-        path_df[path_df["day"] <= horizon]
-        .sort_values(["peer_id", "day"])
-        .groupby("peer_id")
-        .tail(1)
-    )
-    rets = last["ret_pct"]
+    """Statistics at exactly `horizon` trading days.
+
+    A peer that has not finished N days is counted in n_incomplete and is not
+    given a substitute return from its last bar.
+    """
+    empty = {
+        "n": 0,
+        "n_incomplete": 0,
+        "up_rate": None,
+        "avg": None,
+        "median": None,
+        "down_rate": None,
+    }
+    if path_df is None or path_df.empty:
+        return empty
+    peers = int(path_df["peer_id"].nunique())
+    exact = path_df[path_df["day"] == horizon].drop_duplicates("peer_id")
+    rets = exact["ret_pct"]
+    n = int(len(rets))
     return {
-        "n": int(len(rets)),
-        "up_rate": float((rets > 0).mean()) if len(rets) else None,
-        "avg": float(rets.mean()) if len(rets) else None,
-        "median": float(rets.median()) if len(rets) else None,
-        "down_rate": float((rets < 0).mean()) if len(rets) else None,
+        "n": n,
+        "n_incomplete": int(peers - n),
+        "up_rate": float((rets > 0).mean()) if n else None,
+        "avg": float(rets.mean()) if n else None,
+        "median": float(rets.median()) if n else None,
+        "down_rate": float((rets < 0).mean()) if n else None,
     }
 
 
@@ -510,34 +837,194 @@ def peer_trigger_events(
             "量比": round(float(row["vol_ratio"]), 2) if pd.notna(row["vol_ratio"]) else None,
             "醞釀": "Y" if int(row["brewing"]) == 1 else "",
         }
-        last_ret = None
         for h in horizons:
             j = i + h
             if j < len(closes) and not np.isnan(closes[j]):
                 ret = (float(closes[j]) / base - 1) * 100
                 item[f"後{h}日%"] = round(ret, 2)
-                last_ret = ret
             else:
                 item[f"後{h}日%"] = None
-        if last_ret is None:
-            # fallback nearest available within max horizon
-            max_h = max(horizons)
-            for d in range(1, max_h + 1):
-                j = i + d
-                if j < len(closes) and not np.isnan(closes[j]):
-                    last_ret = (float(closes[j]) / base - 1) * 100
-            item["方向"] = "—" if last_ret is None else ("漲" if last_ret > 0 else ("跌" if last_ret < 0 else "平"))
+        # 方向只看第一個要求的天期。尚未走完不拿較短報酬充數。
+        dir_ret = item.get(f"後{horizons[0]}日%")
+        if dir_ret is None:
+            item["方向"] = "未完"
+        elif dir_ret > 0:
+            item["方向"] = "漲"
+        elif dir_ret < 0:
+            item["方向"] = "跌"
         else:
-            # 方向以第一個有值的 horizon 為準（通常 5 日），否則用 last
-            dir_ret = item.get(f"後{horizons[0]}日%")
-            if dir_ret is None:
-                dir_ret = last_ret
-            item["方向"] = "漲" if dir_ret > 0 else ("跌" if dir_ret < 0 else "平")
+            item["方向"] = "平"
         rows.append(item)
     if not rows:
         return pd.DataFrame()
     out = pd.DataFrame(rows).sort_values("觸發日", ascending=False)
     return out.reset_index(drop=True)
+
+
+def round_trip_return_pct(entry_price: float, exit_price: float) -> float:
+    """Percent return after 0.1425% commission each side and 0.3% sell tax."""
+    cost = float(entry_price) * (1.0 + FEE_RATE)
+    proceeds = float(exit_price) * (1.0 - FEE_RATE - SELL_TAX_RATE)
+    if cost == 0:
+        return 0.0
+    return (proceeds / cost - 1.0) * 100.0
+
+
+def max_drawdown_pct(equity: list[float] | np.ndarray) -> float:
+    arr = np.asarray(list(equity), dtype=float)
+    if arr.size == 0:
+        return 0.0
+    peak = np.maximum.accumulate(arr)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        drawdown = np.where(peak > 0, arr / peak - 1.0, 0.0)
+    return float(np.nanmin(drawdown) * 100.0)
+
+
+def _buy_and_hold_equity(closes: np.ndarray) -> tuple[list[float], float]:
+    finite = [(i, float(c)) for i, c in enumerate(closes) if np.isfinite(c) and c > 0]
+    if not finite:
+        return [], 0.0
+    first_i, first = finite[0]
+    last_i, last = finite[-1]
+    shares = 1.0 / (first * (1.0 + FEE_RATE))
+    equity: list[float] = []
+    for i, raw in enumerate(closes):
+        price = float(raw)
+        if not np.isfinite(price) or price <= 0:
+            equity.append(equity[-1] if equity else 1.0)
+            continue
+        if i < first_i:
+            equity.append(1.0)
+        elif i == last_i:
+            equity.append(shares * price * (1.0 - FEE_RATE - SELL_TAX_RATE))
+        else:
+            equity.append(shares * price)
+    total = (equity[-1] - 1.0) * 100.0 if equity else 0.0
+    return equity, float(total)
+
+
+def event_backtest(hist: pd.DataFrame) -> dict:
+    """Event backtest: enter when the green light turns on, exit on the exit red light.
+
+    Costs are 0.1425% each side and 0.3% securities transaction tax on the sell.
+    Gate thresholds are unchanged. Win rate and average return use signal exits
+    only. A still-open trade is force-settled on the last bar for total return
+    and drawdown, and is reported separately.
+    """
+    empty_equity: list[float] = []
+    result = {
+        "n_trades": 0,
+        "n_force_settled": 0,
+        "win_rate": None,
+        "avg_return_pct": None,
+        "total_return_pct": 0.0,
+        "max_drawdown_pct": 0.0,
+        "bh_total_return_pct": 0.0,
+        "bh_max_drawdown_pct": 0.0,
+        "open_settled": False,
+        "trades": [],
+        "equity": empty_equity,
+        "bh_equity": empty_equity,
+        "dates": [],
+    }
+    if hist is None or hist.empty or "close" not in hist.columns:
+        return result
+
+    closes = pd.to_numeric(hist["close"], errors="coerce").to_numpy(dtype=float)
+    n = len(closes)
+    green = (
+        hist["green"].fillna(0).to_numpy().astype(int)
+        if "green" in hist.columns
+        else np.zeros(n, dtype=int)
+    )
+    exit_red = (
+        hist["exit_red"].fillna(0).to_numpy().astype(int)
+        if "exit_red" in hist.columns
+        else np.zeros(n, dtype=int)
+    )
+    if "date" in hist.columns:
+        dates = [pd.Timestamp(d).strftime("%Y-%m-%d") for d in hist["date"]]
+    else:
+        dates = [str(i) for i in range(n)]
+
+    cash = 1.0
+    shares = 0.0
+    entry_i: int | None = None
+    equity: list[float] = []
+    trades: list[dict] = []
+
+    def _trade(entry_idx: int, exit_idx: int, signal_exit: bool) -> dict:
+        entry_px = float(closes[entry_idx])
+        exit_px = float(closes[exit_idx])
+        return {
+            "entry_date": dates[entry_idx],
+            "exit_date": dates[exit_idx],
+            "entry_price": entry_px,
+            "exit_price": exit_px,
+            "ret_pct": round_trip_return_pct(entry_px, exit_px),
+            "signal_exit": signal_exit,
+        }
+
+    for i, raw in enumerate(closes):
+        price = float(raw)
+        prev_green = int(green[i - 1]) if i else 0
+        green_edge = int(green[i]) == 1 and prev_green != 1
+        if np.isfinite(price) and price > 0 and shares == 0 and green_edge and int(exit_red[i]) != 1:
+            shares = cash / (price * (1.0 + FEE_RATE))
+            cash = 0.0
+            entry_i = i
+        elif np.isfinite(price) and price > 0 and shares > 0 and int(exit_red[i]) == 1 and entry_i is not None:
+            cash = shares * price * (1.0 - FEE_RATE - SELL_TAX_RATE)
+            trades.append(_trade(entry_i, i, True))
+            shares = 0.0
+            entry_i = None
+        if shares == 0:
+            equity.append(cash)
+        elif np.isfinite(price) and price > 0:
+            equity.append(shares * price)
+        else:
+            equity.append(equity[-1] if equity else cash)
+
+    open_settled = False
+    if shares > 0 and entry_i is not None:
+        last = n - 1
+        last_px = float(closes[last])
+        if not np.isfinite(last_px) or last_px <= 0:
+            for j in range(n - 1, -1, -1):
+                if np.isfinite(closes[j]) and closes[j] > 0:
+                    last = j
+                    last_px = float(closes[j])
+                    break
+        if np.isfinite(last_px) and last_px > 0:
+            cash = shares * last_px * (1.0 - FEE_RATE - SELL_TAX_RATE)
+            trades.append(_trade(entry_i, last, False))
+            shares = 0.0
+            equity[-1] = cash
+            open_settled = True
+
+    signal = [row for row in trades if row["signal_exit"]]
+    n_signal = len(signal)
+    wins = sum(1 for row in signal if row["ret_pct"] > 0)
+    avg = float(np.mean([row["ret_pct"] for row in signal])) if n_signal else None
+    bh_equity, bh_total = _buy_and_hold_equity(closes)
+    result.update(
+        {
+            "n_trades": n_signal,
+            "n_force_settled": 1 if open_settled else 0,
+            "win_rate": (wins / n_signal) if n_signal else None,
+            "avg_return_pct": avg,
+            "total_return_pct": float((equity[-1] - 1.0) * 100.0) if equity else 0.0,
+            "max_drawdown_pct": max_drawdown_pct(equity),
+            "bh_total_return_pct": bh_total,
+            "bh_max_drawdown_pct": max_drawdown_pct(bh_equity),
+            "open_settled": open_settled,
+            "trades": trades,
+            "equity": equity,
+            "bh_equity": bh_equity,
+            "dates": dates,
+        }
+    )
+    return result
 
 
 # ----- alerts / notify -----
@@ -576,22 +1063,46 @@ def summarize_alert(sid: str, latest: pd.Series, market_weak: bool, disp_active:
     }
 
 
+def _data_date_line(items: list[dict]) -> str:
+    dates: list[str] = []
+    for item in items:
+        day = item.get("date")
+        if day and str(day) not in dates:
+            dates.append(str(day))
+    if len(dates) == 1:
+        return f"資料日：{dates[0]}（FinMind 最近已公告交易日，非盤中即時報價）"
+    if not dates:
+        return "資料日：—（FinMind 日資料，非即時報價）"
+    return "資料日：各檔不同（見下列；FinMind 日資料，非盤中即時報價）"
+
+
+def _alert_detail_lines(items: list[dict]) -> list[str]:
+    lines = []
+    for a in items:
+        brew = "｜醞釀" if a.get("brewing") else ""
+        disp = "｜處置中" if a.get("disp_active") else ""
+        mkt = "｜大盤弱" if a.get("market_weak") else ""
+        err = f"｜{a['error']}" if a.get("error") else ""
+        close_s = fmt_num(a.get("close")) if a.get("close") is not None else "—"
+        lines.append(
+            f"{a['stock_id']}｜資料日{a.get('date') or '—'}｜收{close_s}｜進場{a['entry']}({a['pass_count']}/3)"
+            f"｜{a['exit']}({a['x_pass']}/3)｜乖離{fmt_num(a.get('ma_gap_pct'))}%"
+            f"｜量比{fmt_num(a.get('vol_ratio'))}{brew}{disp}{mkt}{err}"
+        )
+    return lines
+
+
 def format_alert_message(
     items: list[dict],
     title: str = "Quant_Agent 定時監測",
     app_url: str = "",
 ) -> str:
-    lines = [f"【{title}】{datetime.now().strftime('%Y-%m-%d %H:%M')}", ""]
-    for a in items:
-        brew = "｜醞釀" if a.get("brewing") else ""
-        disp = "｜處置中" if a.get("disp_active") else ""
-        mkt = "｜大盤弱" if a.get("market_weak") else ""
-        close_s = fmt_num(a.get("close")) if a.get("close") is not None else "—"
-        lines.append(
-            f"{a['stock_id']} 收{close_s}｜進場{a['entry']}({a['pass_count']}/3)"
-            f"｜{a['exit']}({a['x_pass']}/3)｜乖離{fmt_num(a.get('ma_gap_pct'))}%"
-            f"｜量比{fmt_num(a.get('vol_ratio'))}{brew}{disp}{mkt}"
-        )
+    lines = [
+        f"【{title}】推播時間 {datetime.now().strftime('%Y-%m-%d %H:%M')}",
+        _data_date_line(items),
+        "",
+    ]
+    lines.extend(_alert_detail_lines(items))
     lines.append("")
     if app_url:
         # 純文字通道（Telegram 等）仍需網址；Gmail 另走 HTML 短連結文字
@@ -605,17 +1116,12 @@ def format_alert_html(
     app_url: str = "",
 ) -> str:
     """Gmail HTML：只顯示可點的『觀看完整數據』，不露出長網址。"""
-    lines = [f"【{title}】{datetime.now().strftime('%Y-%m-%d %H:%M')}", ""]
-    for a in items:
-        brew = "｜醞釀" if a.get("brewing") else ""
-        disp = "｜處置中" if a.get("disp_active") else ""
-        mkt = "｜大盤弱" if a.get("market_weak") else ""
-        close_s = fmt_num(a.get("close")) if a.get("close") is not None else "—"
-        lines.append(
-            f"{a['stock_id']} 收{close_s}｜進場{a['entry']}({a['pass_count']}/3)"
-            f"｜{a['exit']}({a['x_pass']}/3)｜乖離{fmt_num(a.get('ma_gap_pct'))}%"
-            f"｜量比{fmt_num(a.get('vol_ratio'))}{brew}{disp}{mkt}"
-        )
+    lines = [
+        f"【{title}】推播時間 {datetime.now().strftime('%Y-%m-%d %H:%M')}",
+        _data_date_line(items),
+        "",
+    ]
+    lines.extend(_alert_detail_lines(items))
     body = _html_escape("\n".join(lines))
     parts = [
         f"<div style='font-family:Arial,sans-serif;font-size:14px;line-height:1.5'>"
@@ -704,19 +1210,71 @@ def send_gmail(
         return False, str(e)
 
 
-def load_notify_state() -> dict:
+def _read_notify_local() -> dict:
     _ensure_data_dir()
     if not STATE_PATH.exists():
         return {}
     try:
-        return json.loads(STATE_PATH.read_text(encoding="utf-8"))
+        raw = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else {}
     except Exception:
         return {}
 
 
-def save_notify_state(state: dict):
+def _write_notify_local(state: dict):
     _ensure_data_dir()
-    STATE_PATH.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    STATE_PATH.write_text(
+        json.dumps(state, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
+def _notify_text(state: dict) -> str:
+    return json.dumps(state, ensure_ascii=False, indent=2) + "\n"
+
+
+def load_notify_state(cfg: dict | None = None) -> dict:
+    """Dedupe state lives on persistent-data so Actions cache eviction cannot replay a push."""
+    local = _read_notify_local()
+    status, text, _sha = fetch_github_text(NOTIFY_STATE_GITHUB_PATH, cfg)
+    if status == "ok" and text:
+        try:
+            remote = json.loads(text)
+        except Exception:
+            remote = None
+        if isinstance(remote, dict):
+            local_stamp = str(local.get("saved_at") or "")
+            remote_stamp = str(remote.get("saved_at") or "")
+            if local_stamp > remote_stamp:
+                push_github_text(
+                    NOTIFY_STATE_GITHUB_PATH,
+                    _notify_text(local),
+                    "chore: persist notify state",
+                    cfg,
+                )
+                return local
+            _write_notify_local(remote)
+            return remote
+    if status == "missing" and local:
+        push_github_text(
+            NOTIFY_STATE_GITHUB_PATH,
+            _notify_text(local),
+            "chore: persist notify state",
+            cfg,
+        )
+    return local
+
+
+def save_notify_state(state: dict, cfg: dict | None = None) -> tuple[bool, str]:
+    payload = dict(state)
+    payload["saved_at"] = datetime.now().isoformat(timespec="seconds")
+    _write_notify_local(payload)
+    return push_github_text(
+        NOTIFY_STATE_GITHUB_PATH,
+        _notify_text(payload),
+        "chore: persist notify state",
+        cfg,
+    )
 
 
 def parse_watchlist(text: str) -> list[str]:
@@ -761,6 +1319,81 @@ def load_github_config(overrides: dict | None = None) -> dict:
             if value:
                 cfg[key] = value
     return cfg
+
+
+def _github_headers(token: str) -> dict[str, str]:
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
+def _github_repo_branch(cfg: dict | None) -> tuple[str, str, str]:
+    resolved = load_github_config(cfg)
+    repo = resolved.get("repo") or DEFAULT_GITHUB_REPO
+    branch = resolved.get("branch") or WATCHLIST_GITHUB_BRANCH
+    token = resolved.get("token") or ""
+    return repo, branch, token
+
+
+def fetch_github_text(path: str, cfg: dict | None = None) -> tuple[str, str | None, str | None]:
+    """Return (status, text, sha). status is ok, missing, or error.
+
+    `path` is explicit so positions and notify state do not reuse the watchlist path.
+    """
+    repo, branch, token = _github_repo_branch(cfg)
+    headers = _github_headers(token)
+    api = f"https://api.github.com/repos/{repo}/contents/{path}"
+    try:
+        resp = requests.get(api, headers=headers, params={"ref": branch}, timeout=30)
+    except Exception as exc:
+        return "error", None, f"連線失敗：{exc}"
+    if resp.status_code == 200:
+        try:
+            payload = resp.json()
+            raw = base64.b64decode(payload.get("content", "")).decode("utf-8")
+            return "ok", raw, payload.get("sha")
+        except Exception as exc:
+            return "error", None, f"內容解析失敗：{exc}"
+    if resp.status_code == 404:
+        raw_url = f"https://raw.githubusercontent.com/{repo}/{branch}/{path}"
+        try:
+            raw_resp = requests.get(raw_url, headers=headers, timeout=30)
+        except Exception:
+            return "missing", None, None
+        if raw_resp.status_code == 200 and raw_resp.text.strip():
+            return "ok", raw_resp.text, None
+        return "missing", None, None
+    return "error", None, f"HTTP {resp.status_code}: {resp.text[:240]}"
+
+
+def push_github_text(path: str, text: str, message: str, cfg: dict | None = None) -> tuple[bool, str]:
+    repo, branch, token = _github_repo_branch(cfg)
+    if not token:
+        return False, "缺少 GITHUB_TOKEN，無法永久寫入"
+    headers = _github_headers(token)
+    api = f"https://api.github.com/repos/{repo}/contents/{path}"
+    sha = None
+    try:
+        existing = requests.get(api, headers=headers, params={"ref": branch}, timeout=30)
+        if existing.status_code == 200:
+            sha = existing.json().get("sha")
+    except Exception as exc:
+        return False, f"讀取遠端檔案失敗：{exc}"
+    content = base64.b64encode(text.encode("utf-8")).decode("ascii")
+    payload = {"message": message, "content": content, "branch": branch}
+    if sha:
+        payload["sha"] = sha
+    try:
+        resp = requests.put(api, headers=headers, json=payload, timeout=30)
+        if resp.status_code in (200, 201):
+            return True, f"已永久寫入 {repo}@{branch}:{path}"
+        return False, f"GitHub 寫入失敗 HTTP {resp.status_code}: {resp.text[:240]}"
+    except Exception as exc:
+        return False, f"GitHub 寫入例外：{exc}"
 
 
 def _watchlist_text(codes: list[str]) -> str:
@@ -896,8 +1529,7 @@ def save_watchlist_durable(codes: list[str], cfg: dict | None = None) -> tuple[b
     )
 
 
-def is_tw_trading_day(now: datetime | None = None) -> bool:
-    """Return whether the Taipei-local date is Monday through Friday."""
+def _as_taipei(now: datetime | None) -> datetime:
     try:
         from zoneinfo import ZoneInfo
 
@@ -905,33 +1537,75 @@ def is_tw_trading_day(now: datetime | None = None) -> bool:
     except Exception:
         tz = None
     if now is None:
-        now = datetime.now(tz) if tz else datetime.now()
-    elif tz is not None and now.tzinfo is None:
-        now = now.replace(tzinfo=tz)
-    elif tz is not None:
-        now = now.astimezone(tz)
-    return now.weekday() < 5
+        return datetime.now(tz) if tz else datetime.now()
+    if tz is None:
+        return now
+    if now.tzinfo is None:
+        return now.replace(tzinfo=tz)
+    return now.astimezone(tz)
 
 
-def is_tw_market_session(now: datetime | None = None) -> bool:
-    """台股一般交易：週一至週五 09:00–13:30（Asia/Taipei）。"""
-    try:
-        from zoneinfo import ZoneInfo
+def fetch_tw_trading_dates(start: str, end: str, token: str) -> set[str] | None:
+    """FinMind TaiwanStockTradingDate. None means the lookup failed (use the local calendar)."""
+    if not token:
+        return None
+    key = (start, end)
+    cached = _TRADING_DATE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    df = fetch_data("TaiwanStockTradingDate", "", start, end, token)
+    if _fetch_error(df):
+        return None
+    if df.empty or "date" not in df.columns:
+        dates: set[str] = set()
+    else:
+        parsed = pd.to_datetime(df["date"], errors="coerce").dt.strftime("%Y-%m-%d")
+        dates = {day for day in parsed.tolist() if isinstance(day, str) and day != "NaT"}
+    _TRADING_DATE_CACHE[key] = dates
+    return dates
 
-        tz = ZoneInfo("Asia/Taipei")
-    except Exception:
-        tz = None
-    if now is None:
-        now = datetime.now(tz) if tz else datetime.now()
-    elif tz is not None and now.tzinfo is None:
-        now = now.replace(tzinfo=tz)
-    elif tz is not None:
-        now = now.astimezone(tz)
 
-    if not is_tw_trading_day(now):
-        return False
-    t = now.hour * 60 + now.minute
-    return (9 * 60) <= t <= (13 * 60 + 30)
+def explain_tw_trading_day(now: datetime | None = None, token: str | None = None) -> tuple[bool, str]:
+    """Weekends, TWSE holidays, and — when a token is present — FinMind's trading calendar.
+
+    A successful FinMind reply wins over the built-in list. A failed reply falls
+    back to that list so a holiday is still skipped when the API is down.
+    """
+    local = _as_taipei(now)
+    if local.weekday() >= 5:
+        return False, "週末"
+    day = local.strftime("%Y-%m-%d")
+    if token:
+        dates = fetch_tw_trading_dates(day, day, token)
+        if dates is not None:
+            if day in dates:
+                return True, "交易日（FinMind 交易日曆）"
+            return False, "休市（FinMind 交易日曆）"
+    if day in TW_MARKET_HOLIDAYS:
+        return False, "休市（內建台股行事曆）"
+    return True, "交易日（內建台股行事曆）"
+
+
+def is_tw_trading_day(now: datetime | None = None, token: str | None = None) -> bool:
+    ok, _why = explain_tw_trading_day(now, token=token)
+    return ok
+
+
+def explain_tw_market_session(now: datetime | None = None, token: str | None = None) -> tuple[bool, str]:
+    """台股一般交易：交易日 09:00–13:30（Asia/Taipei）。休市日不計。"""
+    local = _as_taipei(now)
+    is_open, why = explain_tw_trading_day(local, token=token)
+    if not is_open:
+        return False, f"非台股交易日（{why}）"
+    minutes = local.hour * 60 + local.minute
+    if (9 * 60) <= minutes <= (13 * 60 + 30):
+        return True, "盤中"
+    return False, "非台股盤中時段（交易日 09:00–13:30 台北）"
+
+
+def is_tw_market_session(now: datetime | None = None, token: str | None = None) -> bool:
+    ok, _why = explain_tw_market_session(now, token=token)
+    return ok
 
 
 def is_trigger_alert(alert: dict) -> bool:

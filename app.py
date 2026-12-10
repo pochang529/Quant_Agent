@@ -72,8 +72,26 @@ fwd_days = st.sidebar.selectbox("綠燈／離場／對照觀察天數", options=
 brew_window = st.sidebar.selectbox("醞釀→綠燈觀察窗（交易日）", options=[5, 10, 20], index=1)
 peer_horizon = st.sidebar.selectbox("歷史路徑天數", options=[10, 20, 40], index=1)
 gap_tol = st.sidebar.slider("同條件乖離容差（％點）", min_value=3.0, max_value=15.0, value=8.0, step=1.0)
-manual_disposition = st.sidebar.checkbox("手動標記：目前為處置／注意／分盤", value=False)
+if "manual_disp_ids" in st.session_state:
+    st.session_state.manual_disp_ids = [
+        code for code in st.session_state.manual_disp_ids if code in watchlist_codes
+    ]
+manual_disposition_ids = st.sidebar.multiselect(
+    "手動標記處置／注意／分盤（依代號）",
+    options=watchlist_codes,
+    key="manual_disp_ids",
+    help="每一檔獨立標記，不會套用到其他代號",
+)
+manual_disposition_set = set(manual_disposition_ids)
 risk_pct = st.sidebar.number_input("風險提示：單筆風險佔資金％", min_value=0.5, max_value=5.0, value=1.0, step=0.5)
+capital = st.sidebar.number_input(
+    "部位試算資金（元）",
+    min_value=10_000.0,
+    max_value=1_000_000_000.0,
+    value=1_000_000.0,
+    step=50_000.0,
+    help="只用於 ATR 停損張數試算，不影響燈號",
+)
 
 _default_token = ""
 try:
@@ -82,8 +100,8 @@ except Exception:
     _default_token = ""
 api_token = st.sidebar.text_input("FinMind API Token", value=_default_token, type="password")
 st.sidebar.markdown("---")
-st.sidebar.info("資料更新時間：每日 15:30 後")
-st.sidebar.caption("進場綠燈不變｜實際組可對照同條件歷史｜定時推播見 scripts/")
+st.sidebar.info("FinMind 為日資料。盤中畫面與推播顯示的是最近一個已公告交易日，不是即時報價。完整當日資料多在 15:30 後。")
+st.sidebar.caption("進場綠燈不變｜同條件對照比對同一組三關｜持倉與自選寫入 persistent-data 分支")
 
 stock_id = st.segmented_control(
     "監測股別分頁",
@@ -95,8 +113,13 @@ stock_id = st.segmented_control(
 
 
 @st.cache_data(ttl=3600)
-def cached_bundle(sid, start, end, token, _schema="pos_v1"):
+def cached_bundle(sid, start, end, token, _schema="bundle_v2"):
     return qc.load_stock_bundle(sid, start, end, token)
+
+
+@st.cache_data(ttl=3600)
+def cached_price(sid, start, end, token, _schema="price_v1"):
+    return qc.load_price_history(sid, start, end, token)
 
 
 @st.cache_data(ttl=3600)
@@ -112,20 +135,24 @@ if not api_token:
 start_date, end_date = qc.date_range(lookback_years)
 
 with st.spinner("數據抓取與客觀運算中…"):
-    usable = cached_bundle(stock_id, start_date, end_date, api_token)
+    usable, bundle_errs = cached_bundle(stock_id, start_date, end_date, api_token)
     if usable is None:
-        st.error("獲取資料失敗。請確認 Token／代號。")
+        detail = "；".join(bundle_errs) if bundle_errs else "請確認 Token／代號"
+        st.error(f"獲取資料失敗：{detail}")
         st.stop()
-    disp = cached_disp(stock_id, start_date, end_date, api_token, manual_disposition)
-    mkt = cached_bundle("0050", start_date, end_date, api_token)
+    disp = cached_disp(stock_id, start_date, end_date, api_token, stock_id in manual_disposition_set)
+    mkt, mkt_errs = cached_price("0050", start_date, end_date, api_token)
     market_weak = False
-    market_note = "0050 資料不足"
+    market_note = "0050 價格不足"
+    if mkt_errs:
+        market_note += "（" + "；".join(mkt_errs) + "）"
     if mkt is not None and len(mkt):
         m_latest = mkt.iloc[-1]
         market_weak = bool(m_latest["close"] < m_latest["20MA"])
         market_note = (
             f"0050 {qc.fmt_num(m_latest['close'])}/{qc.fmt_num(m_latest['20MA'])}"
             + (" → 偏弱" if market_weak else " → 未弱")
+            + f"｜資料日 {pd.Timestamp(m_latest['date']).strftime('%Y-%m-%d')}"
         )
 
 latest = usable.iloc[-1]
@@ -145,7 +172,9 @@ vol_v = float(latest["Volume_張"])
 thr_v = float(latest["vol_threshold"])
 vol_ratio = float(latest["vol_ratio"]) if pd.notna(latest["vol_ratio"]) else np.nan
 
-st.subheader(f"基準日：{latest['date'].strftime('%Y-%m-%d')}")
+st.subheader(
+    f"資料日：{latest['date'].strftime('%Y-%m-%d')}（FinMind 最近已公告交易日，非盤中即時）"
+)
 b1, b2 = st.columns(2)
 with b1:
     if disp["active"]:
@@ -241,6 +270,7 @@ else:
 st.markdown("### 進場｜數據對映")
 g1, g2, g3 = st.columns(3)
 with g1:
+    st.caption("融資變化＝融資餘額增減（今日餘額 − 昨日餘額，含現金償還）")
     st.dataframe(
         pd.DataFrame(
             [
@@ -366,29 +396,44 @@ atr = float(latest["ATR14"]) if pd.notna(latest["ATR14"]) else np.nan
 st.markdown("### 部位風控提示")
 if not np.isnan(atr) and atr > 0:
     stop_dist = atr * 1.5
-    risk_budget = 1_000_000 * (risk_pct / 100)
+    risk_budget = float(capital) * (risk_pct / 100)
     shares = risk_budget / stop_dist
     st.caption(
         f"ATR≈{qc.fmt_num(atr)}｜1.5×ATR停損距≈{qc.fmt_num(stop_dist)}｜"
         f"示意停損價≈{qc.fmt_num(close_v - stop_dist)}｜"
-        f"資金100萬風險{risk_pct}%≈{qc.fmt_num(shares, 0)}股（{qc.fmt_num(shares/1000, 2)}張）"
+        f"資金 {capital:,.0f} 元、風險 {risk_pct}% ≈ {qc.fmt_num(shares, 0)} 股"
+        f"（{qc.fmt_num(shares/1000, 2)} 張）"
     )
 
 # ===== 實際組 × 歷史對照 =====
 st.markdown("---")
 st.markdown("## 實際組 × 同條件歷史對照")
 st.caption(
-    f"同條件＝歷史上「被觸發」的日子：進場關數＝目前 {pass_count}/3，且乖離差在 ±{gap_tol}% 點內。"
-    "系統會自動彙整後續走向；不必逐筆人工對完才下結論。"
+    f"同條件＝歷史上 G1／G2／G3 各自與今日相同"
+    f"（{'過' if gate1 else '未過'}／{'過' if gate2 else '未過'}／{'過' if gate3 else '未過'}），"
+    f"且乖離差在 ±{gap_tol} 個百分點內。"
+    "連續達標日合併成一個事件（以該段第一天為觸發日）。"
+    f"後 {fwd_days} 日統計只採用已走完的窗口。"
 )
 
-# simulate today as entry
+# simulate today as entry — same gate set, not merely the same pass count
 sim_pc = pass_count
 sim_gap = ma_gap
-peer_idx = qc.find_peer_indices(usable, sim_pc, sim_gap, gap_tol=gap_tol, exclude_date=latest["date"])
-# need forward room
-peer_idx = np.array([i for i in peer_idx if i + 1 < len(usable)])
-path_df = qc.peer_forward_paths(usable, peer_idx, horizon=peer_horizon)
+peer_idx_raw = qc.find_peer_indices(
+    usable,
+    sim_pc,
+    sim_gap,
+    gap_tol=gap_tol,
+    exclude_date=latest["date"],
+    gate1=1 if gate1 else 0,
+    gate2=1 if gate2 else 0,
+    gate3=1 if gate3 else 0,
+)
+peer_idx = qc.dedupe_clustered_triggers(peer_idx_raw)
+loose_idx = qc.dedupe_clustered_triggers(
+    qc.find_peer_indices(usable, sim_pc, sim_gap, gap_tol=gap_tol, exclude_date=latest["date"])
+)
+path_df = qc.peer_forward_paths(usable, peer_idx, horizon=max(peer_horizon, fwd_days))
 summary = qc.summarize_peer_paths(path_df)
 stats = qc.peer_stats_at_horizon(path_df, fwd_days)
 trigger_tbl = qc.peer_trigger_events(usable, peer_idx, horizons=(5, 10, 20))
@@ -399,32 +444,58 @@ n_yellow = int((usable["yellow"] == 1).sum())
 n_days = int(len(usable))
 
 s1, s2, s3, s4 = st.columns(4)
-s1.metric("同條件觸發次數", f"{stats.get('n', 0)} 次", "見下方事件表")
+s1.metric(
+    "同三關事件",
+    f"{len(peer_idx)} 件",
+    f"達標日 {len(peer_idx_raw)}｜已完成{fwd_days}日 {stats.get('n', 0)}｜未完成 {stats.get('n_incomplete', 0)}",
+)
 s2.metric(
     f"觸發後{fwd_days}日上漲率",
     f"{stats['up_rate'] * 100:.1f}%" if stats.get("up_rate") is not None else "—",
+    "只計已走完",
 )
 s3.metric(
     f"觸發後{fwd_days}日下跌率",
     f"{stats['down_rate'] * 100:.1f}%" if stats.get("down_rate") is not None else "—",
+    "只計已走完",
 )
-s4.metric(f"觸發後{fwd_days}日中位%", qc.fmt_num(stats.get("median")))
+s4.metric(f"觸發後{fwd_days}日中位%", qc.fmt_num(stats.get("median")), "未完成不代入")
 
 # ---- 一眼結論（系統代為彙整）----
 st.markdown("### 一眼結論（系統自動彙整）")
 gate_label = f"{'✅' if gate1 else '❌'}{'✅' if gate2 else '❌'}{'✅' if gate3 else '❌'}"
 st.info(
-    f"今日關數 **{pass_count}/3**（{gate_label}）。"
-    f"同條件定義＝歷史上也必須是 **{pass_count}/3**，"
-    f"所以表內樣本的三關狀態會與今日相同"
-    + ("——今日紅燈時，歷史事件也會是 ❌❌❌。" if pass_count == 0 else "。")
-    + f" 回溯區間內：綠燈 **{n_green}** 筆／黃燈 **{n_yellow}** 筆／交易日 {n_days}。"
-    + ("（綠燈樣本為 0，無法用 🟢🟢🟢 做同條件對照。）" if n_green == 0 else "")
+    f"今日三關 **{gate_label}**（{pass_count}/3）。"
+    f"同條件要求歷史樣本的 G1、G2、G3 各自與今日相同，不是只比過關數量，"
+    f"所以表內每一筆的三關狀態都是 {gate_label}。"
+    f" 連續達標日已合併：{len(peer_idx_raw)} 個達標日 → {len(peer_idx)} 個事件。"
+    f" 回溯區間內：綠燈 **{n_green}** 筆／黃燈 **{n_yellow}** 筆／交易日 {n_days}。"
 )
+completed_n = int(stats.get("n") or 0)
+incomplete_n = int(stats.get("n_incomplete") or 0)
+if completed_n < qc.MIN_PEER_SAMPLES:
+    loose_note = ""
+    if len(loose_idx) > len(peer_idx):
+        loose_note = (
+            f" 若只比關數 {pass_count}/3、不要求同一組關卡，另有 {len(loose_idx)} 個事件，"
+            "那些樣本沒有併入上方統計。"
+        )
+    if completed_n == 0 and incomplete_n:
+        st.warning(
+            f"同三關事件有 {len(peer_idx)} 件，但後 {fwd_days} 日都尚未走完，"
+            "不把最後一個可得報酬當成完整天期。"
+            + loose_note
+        )
+    elif completed_n == 0:
+        st.warning("目前沒有足夠的同三關歷史樣本，無法判斷後續走向。" + loose_note)
+    else:
+        st.warning(
+            f"同三關且已走完 {fwd_days} 日的樣本只有 {completed_n} 筆，"
+            f"少於 {qc.MIN_PEER_SAMPLES} 筆，統計不穩定，只供參考。"
+            + loose_note
+        )
 
-if stats.get("n", 0) == 0:
-    st.warning("目前沒有足夠的同條件歷史樣本，無法判斷後續走向。")
-else:
+if stats.get("n", 0) > 0:
     up_rate = stats.get("up_rate")
     down_rate = stats.get("down_rate")
     med = stats.get("median")
@@ -459,9 +530,9 @@ else:
             [
                 {
                     "項目": "關數／三關",
-                    "歷史同條件中位／典型": f"{pass_count}/3（與今日相同）",
+                    "歷史同條件中位／典型": f"{gate_label}（與今日同一組三關）",
                     "今日": f"{pass_count}/3 {gate_label}",
-                    "解讀": "同條件本來就鎖同關數，不是漏算綠燈",
+                    "解讀": "同條件鎖定 G1／G2／G3 各自相同，不是只鎖關數",
                 },
                 {
                     "項目": "乖離%",
@@ -505,12 +576,21 @@ else:
 
 # chart: peers band + optional actuals
 chart_df = None
-if not summary.empty:
-    chart_df = summary.set_index("day")[["p25", "median", "p75"]]
+chart_src = summary[summary["day"] <= peer_horizon] if not summary.empty else summary
+if not chart_src.empty:
+    chart_df = chart_src.set_index("day")[["p25", "median", "p75"]]
     chart_df.columns = ["歷史P25%", "歷史中位%", "歷史P75%"]
 
-# open positions for this stock
-positions = qc.load_positions()
+# open positions for this stock; remote sync once per session, then the local cache
+if not st.session_state.get("positions_remote_synced"):
+    positions, pos_msg = qc.load_positions(cfg=github_cfg, sync_remote=True)
+    st.session_state.positions_remote_synced = True
+    st.session_state.positions_sync_msg = pos_msg
+else:
+    positions, _pos_msg = qc.load_positions(cfg=github_cfg, sync_remote=False)
+    pos_msg = st.session_state.get("positions_sync_msg") or ""
+if pos_msg:
+    st.caption(pos_msg)
 open_pos = [p for p in positions if p.get("stock_id") == stock_id and p.get("status", "open") == "open"]
 
 overlay_cols = {}
@@ -529,12 +609,14 @@ else:
     col_ret = f"後{fwd_days}日%"
     if col_ret in event_tbl.columns:
         valid = event_tbl[col_ret].dropna()
+        missing_n = int(event_tbl[col_ret].isna().sum())
         up_n = int((valid > 0).sum())
         down_n = int((valid < 0).sum())
         flat_n = int((valid == 0).sum())
         st.write(
-            f"共 **{len(event_tbl)}** 筆＝上方「{stats.get('n', 0)} 次」。"
-            f"以 **後{fwd_days}日** 計：漲 **{up_n}**／跌 **{down_n}**／平 **{flat_n}**"
+            f"事件 **{len(event_tbl)}** 件（連續達標已合併）。"
+            f"後 {fwd_days} 日已走完 **{len(valid)}** 件：漲 **{up_n}**／跌 **{down_n}**／平 **{flat_n}**。"
+            f"尚未走完 **{missing_n}** 件，報酬留空，不計入上漲率與中位數。"
         )
     st.dataframe(event_tbl, hide_index=True, use_container_width=True)
     st.caption("每一列＝歷史上一次與今日條件吻合的觸發；可在下方選一筆與今日對照。")
@@ -637,8 +719,8 @@ if chart_df is not None:
         plot = plot.join(ser.rename(name), how="outer")
     st.line_chart(plot)
     st.caption(
-        "路徑＝歷史每次「同條件觸發」後的報酬分布（相對觸發日收盤）。"
-        "縱軸％｜橫軸＝觸發後第 N 個交易日。可與實際持倉／選中事件曲線對照。"
+        "路徑＝每個同三關事件（連續段的第一天）之後的報酬分布（相對觸發日收盤）。"
+        "縱軸％｜橫軸＝觸發後第 N 個交易日。尾端樣本變少，是因為較近的事件還沒走完，不是把最後報酬往後填。"
     )
 else:
     st.info("同條件歷史樣本不足，無法畫路徑。可放寬乖離容差或拉長回溯年數。")
@@ -651,7 +733,7 @@ st.write(
     f"｜收盤 **{qc.fmt_num(close_v)}**｜容差 ±{gap_tol}% 點"
 )
 # register actual position
-st.markdown("### 登記實際進場（寫入本機 data/positions.json，不上傳 Git）")
+st.markdown("### 登記實際進場（寫入 GitHub `persistent-data`，與自選清單同一套永久庫）")
 with st.form("add_pos"):
     fc1, fc2, fc3 = st.columns(3)
     entry_price = fc1.number_input("進場均價", min_value=0.01, value=float(close_v), step=0.5)
@@ -684,9 +766,20 @@ with st.form("add_pos"):
         row = rows.iloc[0] if not rows.empty else latest
         rec = qc.snapshot_from_row(stock_id, row, entry_price, lots, notes, factors)
         rec["entry_date"] = ed.strftime("%Y-%m-%d")
-        qc.add_position(rec)
-        st.success(f"已登記 {rec['id']}｜{stock_id} {lots}張 @ {entry_price}")
+        rec, ok, info = qc.add_position(rec, cfg=github_cfg)
+        if ok:
+            st.session_state.positions_flash = ("ok", f"已登記 {rec['id']}｜{stock_id} {lots}張 @ {entry_price}。{info}")
+        else:
+            st.session_state.positions_flash = ("warn", info)
+        st.session_state.positions_remote_synced = True
         st.rerun()
+
+flash = st.session_state.pop("positions_flash", None)
+if flash:
+    if flash[0] == "ok":
+        st.success(flash[1])
+    else:
+        st.warning(flash[1])
 
 if positions:
     st.markdown("### 持倉清單")
@@ -716,8 +809,12 @@ if positions:
         cx1, cx2 = st.columns(2)
         exit_px = cx1.number_input("平倉價", min_value=0.01, value=float(close_v), key="exit_px")
         if cx2.button("確認平倉"):
-            qc.close_position(close_id, exit_price=exit_px)
-            st.success("已結案")
+            ok, info = qc.close_position(close_id, exit_price=exit_px, cfg=github_cfg)
+            if ok:
+                st.session_state.positions_flash = ("ok", f"已結案。{info}")
+            else:
+                st.session_state.positions_flash = ("warn", info)
+            st.session_state.positions_remote_synced = True
             st.rerun()
 
 # ===== 歷史驗證（總覽）=====
@@ -748,6 +845,63 @@ n2.metric(
     f"平均 {qc.fmt_num(exit_fwd['fwd_ret'].mean() if len(exit_fwd) else np.nan)}%",
 )
 
+st.markdown("### 事件回測（綠燈進、離場紅燈出）")
+st.caption(
+    "進場：進場綠燈由未亮轉為亮起的第一天，以收盤買進。"
+    "出場：持有期間出現離場紅燈（三關全觸發）的當天，以收盤賣出。"
+    "手續費單邊 0.1425%，賣出另計證交稅 0.3%。"
+    "門檻與畫面上的燈號相同；這裡只把歷史燈號做成一段複利試算，期末若仍持有會強制結算，但不計入勝率。"
+)
+bt = qc.event_backtest(usable)
+b1, b2, b3, b4 = st.columns(4)
+b1.metric("訊號出場筆數", f"{bt['n_trades']} 筆", f"期末結算 {bt['n_force_settled']} 筆")
+b2.metric(
+    "勝率（訊號出場）",
+    f"{bt['win_rate'] * 100:.1f}%" if bt.get("win_rate") is not None else "—",
+)
+b3.metric("平均報酬（訊號出場）", f"{qc.fmt_num(bt.get('avg_return_pct'))}%")
+b4.metric(
+    "策略總報酬",
+    f"{qc.fmt_num(bt.get('total_return_pct'))}%",
+    f"最大回撤 {qc.fmt_num(bt.get('max_drawdown_pct'))}%",
+)
+h1, h2 = st.columns(2)
+h1.metric(
+    "同期買進持有",
+    f"{qc.fmt_num(bt.get('bh_total_return_pct'))}%",
+    f"最大回撤 {qc.fmt_num(bt.get('bh_max_drawdown_pct'))}%",
+)
+h2.metric(
+    "報酬差（策略 − 買進持有）",
+    f"{qc.fmt_num((bt.get('total_return_pct') or 0) - (bt.get('bh_total_return_pct') or 0))}%",
+)
+if bt.get("dates") and bt.get("equity") and bt.get("bh_equity"):
+    bt_chart = pd.DataFrame(
+        {"策略權益": bt["equity"], "買進持有": bt["bh_equity"]},
+        index=pd.to_datetime(bt["dates"]),
+    )
+    st.line_chart(bt_chart)
+    st.caption("權益起點為 1。持有期間用收盤市值，賣出當日才扣手續費與證交稅。買進持有在最後一根同樣扣費後結算。")
+if bt.get("trades"):
+    trade_view = pd.DataFrame(bt["trades"])
+    trade_view["出場方式"] = trade_view["signal_exit"].map({True: "離場紅燈", False: "期末結算"})
+    trade_view = trade_view.rename(
+        columns={
+            "entry_date": "進場日",
+            "exit_date": "出場日",
+            "entry_price": "進場價",
+            "exit_price": "出場價",
+            "ret_pct": "報酬%",
+        }
+    )
+    st.dataframe(
+        trade_view[["進場日", "出場日", "進場價", "出場價", "報酬%", "出場方式"]],
+        hide_index=True,
+        use_container_width=True,
+    )
+else:
+    st.caption("這段歷史沒有綠燈轉亮的進場事件。")
+
 # ===== 自選掃描 =====
 st.markdown("---")
 st.markdown("## 自選清單掃描")
@@ -755,14 +909,20 @@ codes = qc.parse_watchlist(watchlist_raw)
 scan_rows = []
 with st.spinner("掃描自選…"):
     for code in codes:
-        u = cached_bundle(code, start_date, end_date, api_token)
+        u, scan_errs = cached_bundle(code, start_date, end_date, api_token)
         if u is None:
-            scan_rows.append({"代號": code, "狀態": "失敗"})
+            scan_rows.append(
+                {
+                    "代號": code,
+                    "狀態": "失敗",
+                    "原因": "；".join(scan_errs) if scan_errs else "無資料",
+                }
+            )
             continue
         L = u.iloc[-1]
         pc = int(L["pass_count"])
         xp = int(L["x_pass"])
-        dstat = cached_disp(code, start_date, end_date, api_token, manual_disposition if code == stock_id else False)
+        dstat = cached_disp(code, start_date, end_date, api_token, code in manual_disposition_set)
         entry_label = "綠" if pc == 3 else ("黃" if pc == 2 else "紅")
         if pc == 3 and (dstat["active"] or market_weak):
             entry_label = "僅觀察"
@@ -792,10 +952,11 @@ st.markdown("## 定時監測與推播")
 st.markdown(
     """
 1. 推播通道見 `.streamlit/secrets.toml`（Gmail／Telegram／Discord）
-2. **固定推播**：週一至五 **09:00 開盤／11:30 盤中／15:40 收盤**（台北）
-3. **達標即推播**：09:00–13:30 每 15 分鐘檢查；進場綠／黃／僅觀察、離場黃／紅或醞釀狀態改變時推播
-4. 本機測試：`python scripts/daily_notify.py --force`
-5. 排程：`powershell -ExecutionPolicy Bypass -File scripts/register_windows_task.ps1`
-6. 注意：FinMind 日頻資料盤中可能仍是「最近已公告日」；完整當日收盤常約 15:30 後才齊
+2. **固定推播**：交易日 **09:00 開盤／11:30 盤中／15:40 收盤**（台北）。週末與證交所休市不推播
+3. **達標即推播**：交易日 09:00–13:30 每 15 分鐘檢查；進場綠／黃／僅觀察、離場黃／紅或醞釀狀態改變時推播
+4. 推播內的「資料日」是 FinMind 最近已公告的交易日，盤中不是即時報價
+5. 持倉與推播去重狀態和自選清單一樣，寫在 GitHub `persistent-data`，不靠 Actions 快取
+6. 本機測試：`python scripts/daily_notify.py --force`
+7. 排程：`powershell -ExecutionPolicy Bypass -File scripts/register_windows_task.ps1`
 """
 )

@@ -2,6 +2,7 @@
 推播分為兩條並行路徑：
 1. 盤中每 15 分鐘檢查，燈號達標且相對上次有變化時推播。
 2. 09:00 開盤、11:30 盤中、15:40 收盤固定推播完整數據。
+週末與證交所休市不推播。去重狀態寫入 persistent-data，不靠本機或 Actions 快取。
 
 用法：
   python scripts/daily_notify.py
@@ -21,6 +22,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+
+import pandas as pd
 
 import quant_core as qc
 
@@ -94,15 +97,19 @@ def main():
     parser.add_argument("--years", type=int, default=1)
     args = parser.parse_args()
 
-    # 固定推播允許收盤後執行，但週末仍不打 API。
-    if args.fixed and not args.force and not qc.is_tw_trading_day():
-        print("SKIP: 非台股交易日，不執行固定推播")
-        sys.exit(0)
-    if not args.fixed and not args.force and not args.ignore_hours and not qc.is_tw_market_session():
-        print("SKIP: 非台股盤中時段（週一至五 09:00–13:30 台北），不打 API")
-        sys.exit(0)
-
     token = load_token()
+    # 週末不打日曆 API。有 token 時休市改查 FinMind 交易日，失敗才退回內建行事曆。
+    if args.fixed and not args.force:
+        is_open, why = qc.explain_tw_trading_day(token=token or None)
+        if not is_open:
+            print(f"SKIP: 非台股交易日（{why}），不執行固定推播")
+            sys.exit(0)
+    if not args.fixed and not args.force and not args.ignore_hours:
+        in_session, why = qc.explain_tw_market_session(token=token or None)
+        if not in_session:
+            print(f"SKIP: {why}，不打 API")
+            sys.exit(0)
+
     if not token:
         print("ERROR: 找不到 FINMIND_TOKEN")
         sys.exit(1)
@@ -111,7 +118,10 @@ def main():
     start, end = qc.date_range(args.years)
 
     codes = qc.load_watchlist_durable()
-    for p in qc.load_positions():
+    positions, pos_warn = qc.load_positions()
+    if pos_warn:
+        print(f"WARN: {pos_warn}")
+    for p in positions:
         if p.get("status", "open") == "open":
             sid = p.get("stock_id")
             if sid and sid not in codes:
@@ -122,15 +132,18 @@ def main():
         sys.exit(1)
     print(f"WATCHLIST: {', '.join(codes)}")
 
-    mkt = qc.load_stock_bundle("0050", start, end, token)
+    mkt, mkt_errs = qc.load_price_history("0050", start, end, token)
     market_weak = False
     if mkt is not None and len(mkt):
         ml = mkt.iloc[-1]
         market_weak = bool(ml["close"] < ml["20MA"])
+        print(f"MARKET: 0050 資料日 {pd.Timestamp(ml['date']).strftime('%Y-%m-%d')} weak={market_weak}")
+    elif mkt_errs:
+        print("WARN: 0050 價格不足，大盤偏弱改視為否：" + "；".join(mkt_errs))
 
     alerts = []
     for sid in codes:
-        u = qc.load_stock_bundle(sid, start, end, token)
+        u, errs = qc.load_stock_bundle(sid, start, end, token)
         if u is None:
             alerts.append(
                 {
@@ -146,6 +159,7 @@ def main():
                     "vol_ratio": None,
                     "disp_active": False,
                     "market_weak": market_weak,
+                    "error": "；".join(errs) if errs else "無資料",
                 }
             )
             continue
@@ -228,7 +242,11 @@ def main():
         else:
             state["fingerprint"] = fingerprint
             state["last_push"] = msg
-        qc.save_notify_state(state)
+        ok_state, state_info = qc.save_notify_state(state)
+        print("STATE:", state_info)
+        if not ok_state:
+            print("WARN: 去重狀態未寫入 persistent-data，下次可能重複推播")
+            sys.exit(3)
     else:
         sys.exit(2)
 
