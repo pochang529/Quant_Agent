@@ -401,6 +401,26 @@ with g3:
     else:
         st.error(f"量能未過｜量比仍差 {qc.fmt_num(1.5 - vol_ratio)}")
 
+# ===== K線 =====
+st.markdown("---")
+st.markdown("## K線")
+_price_for_candle = usable.copy()
+_price_for_candle["date"] = pd.to_datetime(_price_for_candle["date"])
+_candle = qc.build_candlestick_figure(_price_for_candle, title=f"{stock_id} K線")
+if _candle is None:
+    st.warning("K線無資料：缺少開、高、低、收，無法畫K線")
+else:
+    st.plotly_chart(
+        _candle,
+        width="stretch",
+        theme=None,
+        config={"scrollZoom": True, "displaylogo": False},
+    )
+    st.caption(
+        "紅K＝收盤高於或等於開盤，綠K＝收盤低於開盤。"
+        "預設近 120 個交易日，可滾輪縮放、拖曳平移；非交易日不留空。成交量單位為張。"
+    )
+
 # ===== 收盤價期間對照 =====
 st.markdown("---")
 st.markdown("## 收盤價期間對照")
@@ -460,11 +480,7 @@ else:
         }
     )
     st.dataframe(table_df, hide_index=True, use_container_width=True)
-    chart_df = sliced.set_index("date")[["close", "20MA"]].rename(
-        columns={"close": "收盤價", "20MA": "20MA"}
-    )
-    st.line_chart(chart_df)
-    st.caption(f"{stock_id}｜{period_choice}收盤價對照（含 20MA）")
+    st.caption(f"{stock_id}｜{period_choice}收盤與月線對照表")
 
 # ===== 離場 =====
 st.markdown("---")

@@ -2580,6 +2580,170 @@ def format_close_report(overview: str, blocks: list[str], now: datetime | None =
     return "\n".join(parts)
 
 
+# 台股慣例：收盤 ≥ 開盤為紅K，收盤 < 開盤為綠K。
+CANDLE_UP_COLOR = "#e53935"
+CANDLE_DOWN_COLOR = "#2e7d32"
+CANDLE_DEFAULT_BARS = 120
+
+
+def _series_col(frame: pd.DataFrame, *names: str) -> pd.Series | None:
+    for name in names:
+        if name in frame.columns:
+            return frame[name]
+    return None
+
+
+def prepare_candle_frame(panel) -> pd.DataFrame | None:
+    """OHLCV for the K-line. Missing open/high/low/close returns None; volume may be absent."""
+    if not isinstance(panel, pd.DataFrame) or panel.empty or "date" not in panel.columns:
+        return None
+    open_s = _series_col(panel, "open", "Open")
+    high_s = _series_col(panel, "max", "high", "High")
+    low_s = _series_col(panel, "min", "low", "Low")
+    close_s = _series_col(panel, "close", "Close")
+    if open_s is None or high_s is None or low_s is None or close_s is None:
+        return None
+    work = pd.DataFrame(
+        {
+            "date": pd.to_datetime(panel["date"], errors="coerce"),
+            "open": pd.to_numeric(open_s, errors="coerce"),
+            "high": pd.to_numeric(high_s, errors="coerce"),
+            "low": pd.to_numeric(low_s, errors="coerce"),
+            "close": pd.to_numeric(close_s, errors="coerce"),
+        }
+    )
+    volume = _series_col(panel, "Volume_張")
+    raw_volume = _series_col(panel, "Trading_Volume", "volume")
+    if volume is not None:
+        work["volume"] = pd.to_numeric(volume, errors="coerce")
+    elif raw_volume is not None:
+        work["volume"] = pd.to_numeric(raw_volume, errors="coerce") / 1000.0
+    else:
+        work["volume"] = np.nan
+    work = work.dropna(subset=["date", "open", "high", "low", "close"])
+    if work.empty:
+        return None
+    work = work.sort_values("date").drop_duplicates("date")
+    work["high"] = work[["high", "open", "close"]].max(axis=1)
+    work["low"] = work[["low", "open", "close"]].min(axis=1)
+    work["ma5"] = work["close"].rolling(5).mean()
+    if "20MA" in panel.columns:
+        aligned = panel.copy()
+        aligned["date"] = pd.to_datetime(aligned["date"], errors="coerce")
+        aligned = aligned.dropna(subset=["date"]).drop_duplicates("date")
+        ma20 = pd.to_numeric(aligned.set_index("date")["20MA"], errors="coerce")
+        work["ma20"] = work["date"].map(ma20)
+        if work["ma20"].isna().all():
+            work["ma20"] = work["close"].rolling(20).mean()
+    else:
+        work["ma20"] = work["close"].rolling(20).mean()
+    work["ma60"] = work["close"].rolling(60).mean()
+    work["vol20"] = work["volume"].rolling(20).mean()
+    work["x"] = work["date"].dt.strftime("%Y-%m-%d")
+    return work.reset_index(drop=True)
+
+
+def build_candlestick_figure(panel, *, bars: int = CANDLE_DEFAULT_BARS, title: str = ""):
+    """Interactive K-line. None when OHLC is missing. Plotly is imported here so notify jobs stay light."""
+    frame = prepare_candle_frame(panel)
+    if frame is None:
+        return None
+    import plotly.graph_objects as go
+    from plotly.subplots import make_subplots
+
+    count = len(frame)
+    window = max(int(bars or CANDLE_DEFAULT_BARS), 1)
+    start = max(count - window, 0)
+    x = frame["x"]
+    up = frame["close"] >= frame["open"]
+    volume_colors = [CANDLE_UP_COLOR if flag else CANDLE_DOWN_COLOR for flag in up]
+    candle_hover = (
+        "日期：%{x}<br>開：%{open}<br>高：%{high}<br>低：%{low}<br>收：%{close}"
+        "<br>成交量：%{customdata:,.0f} 張<extra></extra>"
+    )
+    fig = make_subplots(
+        rows=2,
+        cols=1,
+        shared_xaxes=True,
+        vertical_spacing=0.03,
+        row_heights=[0.72, 0.28],
+    )
+    fig.add_trace(
+        go.Candlestick(
+            x=x,
+            open=frame["open"],
+            high=frame["high"],
+            low=frame["low"],
+            close=frame["close"],
+            customdata=frame["volume"],
+            increasing_line_color=CANDLE_UP_COLOR,
+            increasing_fillcolor=CANDLE_UP_COLOR,
+            decreasing_line_color=CANDLE_DOWN_COLOR,
+            decreasing_fillcolor=CANDLE_DOWN_COLOR,
+            name="K線",
+            hovertemplate=candle_hover,
+        ),
+        row=1,
+        col=1,
+    )
+    for column, name, color in (
+        ("ma5", "5日線", "#fb8c00"),
+        ("ma20", "月線20MA", "#1e88e5"),
+        ("ma60", "季線60MA", "#8e24aa"),
+    ):
+        fig.add_trace(
+            go.Scatter(
+                x=x,
+                y=frame[column],
+                name=name,
+                mode="lines",
+                line={"color": color, "width": 1.4},
+                hovertemplate=f"{name}：%{{y:.2f}}<extra></extra>",
+            ),
+            row=1,
+            col=1,
+        )
+    fig.add_trace(
+        go.Bar(
+            x=x,
+            y=frame["volume"],
+            name="成交量",
+            marker_color=volume_colors,
+            hovertemplate="日期：%{x}<br>成交量：%{y:,.0f} 張<extra></extra>",
+        ),
+        row=2,
+        col=1,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=x,
+            y=frame["vol20"],
+            name="均量線",
+            mode="lines",
+            line={"color": "#546e7a", "width": 1.4},
+            hovertemplate="均量線：%{y:,.0f} 張<extra></extra>",
+        ),
+        row=2,
+        col=1,
+    )
+    axis_range = [start - 0.5, count - 0.5]
+    fig.update_layout(
+        title=title or None,
+        height=680,
+        hovermode="x unified",
+        dragmode="zoom",
+        legend={"orientation": "h", "yanchor": "bottom", "y": 1.02, "x": 0},
+        margin={"l": 48, "r": 16, "t": 56, "b": 24},
+        xaxis_rangeslider_visible=False,
+        paper_bgcolor="white",
+        plot_bgcolor="white",
+    )
+    fig.update_xaxes(type="category", range=axis_range, showgrid=False)
+    fig.update_yaxes(title_text="價格", row=1, col=1, gridcolor="#eeeeee")
+    fig.update_yaxes(title_text="成交量（張）", row=2, col=1, gridcolor="#eeeeee")
+    return fig
+
+
 def format_close_html(text: str, app_url: str = "") -> str:
     body = _html_escape(text)
     parts = [

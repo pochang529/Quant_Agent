@@ -775,3 +775,68 @@ def test_watchlist_notes_roundtrip_and_control_merge():
     again = qc.merge_watchlist_entries(merged, today="2026-12-11")
     assert [item["code"] for item in again] == codes
     assert next(item for item in again if item["code"] == "2409")["added"] == "2026-12-10"
+
+
+def _ohlc(n=150, volume=1_500_000.0, with_open=True):
+    dates = pd.bdate_range("2025-01-02", periods=n)
+    close = 100 + np.arange(n, dtype=float) * 0.2
+    # Even bars close above the open (red). Odd bars close below the open (green).
+    open_ = close - np.where(np.arange(n) % 2 == 0, 1.0, -1.0)
+    frame = pd.DataFrame(
+        {
+            "date": dates,
+            "max": np.maximum(open_, close) + 0.5,
+            "min": np.minimum(open_, close) - 0.5,
+            "close": close,
+            "Trading_Volume": np.full(n, volume),
+        }
+    )
+    if with_open:
+        frame["open"] = open_
+    return frame
+
+
+def test_candlestick_taiwan_colors_mas_and_volume():
+    frame = _ohlc()
+    prepared = qc.prepare_candle_frame(frame)
+    assert prepared is not None
+    assert len(prepared) == 150
+    assert prepared["volume"].iloc[0] == 1500
+    assert abs(prepared["ma20"].iloc[-1] - prepared["close"].iloc[-20:].mean()) < 1e-9
+    assert abs(prepared["vol20"].iloc[-1] - 1500) < 1e-9
+    # Weekends are not inserted; x is only the trading dates we passed.
+    assert list(prepared["x"]) == [d.strftime("%Y-%m-%d") for d in frame["date"]]
+
+    fig = qc.build_candlestick_figure(frame, title="6217 K線")
+    assert fig is not None
+    names = [trace.name for trace in fig.data]
+    assert names == ["K線", "5日線", "月線20MA", "季線60MA", "成交量", "均量線"]
+    candle = fig.data[0]
+    assert candle.increasing.fillcolor == qc.CANDLE_UP_COLOR == "#e53935"
+    assert candle.decreasing.fillcolor == qc.CANDLE_DOWN_COLOR == "#2e7d32"
+    assert candle.increasing.line.color == qc.CANDLE_UP_COLOR
+    assert candle.decreasing.line.color == qc.CANDLE_DOWN_COLOR
+    hover = candle.hovertemplate
+    for label in ("日期", "開", "高", "低", "收", "成交量"):
+        assert label in hover
+    volume = fig.data[4]
+    assert volume.y[0] == 1500
+    assert volume.marker.color[0] == qc.CANDLE_UP_COLOR
+    assert volume.marker.color[1] == qc.CANDLE_DOWN_COLOR
+    # Default window is the last 120 trading days, contiguous on a category axis.
+    assert list(fig.layout.xaxis.range) == [150 - 120 - 0.5, 149.5]
+    assert fig.layout.xaxis.type == "category"
+    assert fig.layout.xaxis.rangeslider.visible is False
+
+
+def test_candlestick_missing_ohlc_returns_none():
+    assert qc.prepare_candle_frame(None) is None
+    assert qc.build_candlestick_figure(pd.DataFrame()) is None
+    assert qc.build_candlestick_figure(_ohlc(with_open=False)) is None
+    broken = _ohlc(n=5)
+    broken.loc[0, "open"] = np.nan
+    prepared = qc.prepare_candle_frame(broken)
+    assert prepared is not None
+    assert len(prepared) == 4
+    short = qc.build_candlestick_figure(_ohlc(n=10))
+    assert list(short.layout.xaxis.range) == [-0.5, 9.5]
