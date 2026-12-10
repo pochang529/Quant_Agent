@@ -1,16 +1,11 @@
 name: Quant Agent Scheduled Notify
 on:
   schedule:
-    # Trigger checks every 15 minutes, excluding the fixed 09:00/11:30 slots.
-    - cron: "15,30,45 1 * * 1-5"
-    - cron: "0,15,30,45 2 * * 1-5"
-    - cron: "0,15,45 3 * * 1-5"
-    - cron: "0,15,30,45 4 * * 1-5"
-    - cron: "0,15,30 5 * * 1-5"
-    # Fixed reports: Taipei 09:00 open, 11:30 midday, 15:40 close.
-    - cron: "0 1 * * 1-5"
-    - cron: "30 3 * * 1-5"
-    - cron: "40 7 * * 1-5"
+    # Weekdays only. Asia/Taipei is UTC+8 all year.
+    # 13:00 Taipei intraday snapshot: light-change notification.
+    - cron: "0 5 * * 1-5"
+    # 20:30 Taipei after-close report, once institutional and margin data are out.
+    - cron: "30 12 * * 1-5"
   workflow_dispatch:
 
 concurrency:
@@ -25,22 +20,16 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      # 去重狀態與昨日翻身訊號寫在 persistent-data（data/notify_state.json）。
+      # 週末已由 cron 排除；證交所休市由腳本裡的交易日曆略過。
       - run: pip install requests pandas numpy
-      - name: Restore notification state
-        uses: actions/cache/restore@v4
-        with:
-          path: data/notify_state.json
-          key: quant-agent-notify-state-${{ github.run_id }}
-          restore-keys: quant-agent-notify-state-
       - name: Run scheduled notification
         if: github.event_name == 'schedule'
         shell: bash
         run: |
           case "${{ github.event.schedule }}" in
-            "0 1 * * 1-5") python scripts/daily_notify.py --fixed open ;;
-            "30 3 * * 1-5") python scripts/daily_notify.py --fixed midday ;;
-            "40 7 * * 1-5") python scripts/daily_notify.py --fixed close ;;
-            *) python scripts/daily_notify.py ;;
+            "30 12 * * 1-5") python scripts/daily_notify.py --slot close ;;
+            *) python scripts/daily_notify.py --slot intraday ;;
           esac
         env:
           FINMIND_TOKEN: ${{ secrets.FINMIND_TOKEN }}
@@ -56,7 +45,7 @@ jobs:
           APP_URL: ${{ secrets.APP_URL }}
       - name: Run manual notification
         if: github.event_name == 'workflow_dispatch'
-        run: python scripts/daily_notify.py --force
+        run: python scripts/daily_notify.py --slot close --force
         env:
           FINMIND_TOKEN: ${{ secrets.FINMIND_TOKEN }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -69,9 +58,3 @@ jobs:
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
           GMAIL_TO: ${{ secrets.GMAIL_TO }}
           APP_URL: ${{ secrets.APP_URL }}
-      - name: Save notification state
-        if: always()
-        uses: actions/cache/save@v4
-        with:
-          path: data/notify_state.json
-          key: quant-agent-notify-state-${{ github.run_id }}

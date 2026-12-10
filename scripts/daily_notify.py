@@ -1,16 +1,14 @@
 """
-推播分為兩條並行路徑：
-1. 盤中每 15 分鐘檢查，燈號達標且相對上次有變化時推播。
-2. 09:00 開盤、11:30 盤中、15:40 收盤固定推播完整數據。
+每個交易日兩次推播（Asia/Taipei，週末與休市不跑）：
+1. 13:00 盤中快照：燈號有變化才推，沿用原本的達標即時格式。
+2. 20:30 收盤後分析：總覽＋每檔翻身／紅旗白話說明。
+手動 workflow_dispatch 走收盤後分析。去重與昨日訊號寫在 persistent-data。
 
 用法：
-  python scripts/daily_notify.py
-  python scripts/daily_notify.py --force          # 略過盤中時段限制＋強制推播
-  python scripts/daily_notify.py --ignore-hours   # 僅略過時段（仍做狀態去重）
-  python scripts/daily_notify.py --fixed open
-  python scripts/daily_notify.py --fixed midday
-  python scripts/daily_notify.py --fixed close
-  python scripts/daily_notify.py --fixed close --dry-run
+  python scripts/daily_notify.py --slot intraday
+  python scripts/daily_notify.py --slot close
+  python scripts/daily_notify.py --slot close --dry-run
+  python scripts/daily_notify.py --force          # 略過休市檢查，送出收盤後分析
 """
 from __future__ import annotations
 
@@ -21,6 +19,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+
+import pandas as pd
 
 import quant_core as qc
 
@@ -81,37 +81,58 @@ def load_push_config():
     return cfg
 
 
+def _resolve_slot(args) -> str:
+    if args.slot:
+        return args.slot
+    if args.fixed == "close" or args.force:
+        return "close"
+    return "intraday"
+
+
+def _empty_frame_on_error(frame: pd.DataFrame) -> pd.DataFrame:
+    if qc._fetch_error(frame):
+        return pd.DataFrame()
+    return frame
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--force", action="store_true", help="略過盤中限制＋強制推播")
-    parser.add_argument("--ignore-hours", action="store_true", help="略過盤中時段限制")
+    parser.add_argument("--force", action="store_true", help="略過休市檢查並強制推播")
+    parser.add_argument("--ignore-hours", action="store_true", help="相容舊參數；排程已改由 --slot 指定")
+    parser.add_argument("--slot", choices=("intraday", "close"), help="intraday=13:00 變化推播，close=20:30 收盤分析")
     parser.add_argument(
         "--fixed",
         choices=("open", "midday", "close"),
-        help="固定推播時段；不受觸發條件與狀態去重限制",
+        help="相容舊參數；close 等於 --slot close",
     )
     parser.add_argument("--dry-run", action="store_true", help="抓取並列印推播內容，但不送出")
     parser.add_argument("--years", type=int, default=1)
     args = parser.parse_args()
-
-    # 固定推播允許收盤後執行，但週末仍不打 API。
-    if args.fixed and not args.force and not qc.is_tw_trading_day():
-        print("SKIP: 非台股交易日，不執行固定推播")
-        sys.exit(0)
-    if not args.fixed and not args.force and not args.ignore_hours and not qc.is_tw_market_session():
-        print("SKIP: 非台股盤中時段（週一至五 09:00–13:30 台北），不打 API")
-        sys.exit(0)
+    slot = _resolve_slot(args)
 
     token = load_token()
+    # 週末不打日曆 API。有 token 時休市改查 FinMind 交易日，失敗才退回內建行事曆。
+    if not args.force:
+        is_open, why = qc.explain_tw_trading_day(token=token or None)
+        if not is_open:
+            print(f"SKIP: 非台股交易日（{why}），不執行{('收盤分析' if slot == 'close' else '盤中快照')}")
+            sys.exit(0)
+
     if not token:
         print("ERROR: 找不到 FINMIND_TOKEN")
         sys.exit(1)
 
     push = load_push_config()
     start, end = qc.date_range(args.years)
+    fund_start, fund_end = qc.date_range(max(args.years, 2))
 
-    codes = qc.load_watchlist_durable()
-    for p in qc.load_positions():
+    entries = qc.load_watchlist_entries()
+    notes = {entry["code"]: entry for entry in entries}
+    codes = [entry["code"] for entry in entries]
+    positions, pos_warn = qc.load_positions()
+    if pos_warn:
+        print(f"WARN: {pos_warn}")
+    for p in positions:
         if p.get("status", "open") == "open":
             sid = p.get("stock_id")
             if sid and sid not in codes:
@@ -121,16 +142,22 @@ def main():
         print("ERROR: watchlist 與持倉皆空")
         sys.exit(1)
     print(f"WATCHLIST: {', '.join(codes)}")
+    print(f"SLOT: {slot}")
 
-    mkt = qc.load_stock_bundle("0050", start, end, token)
+    mkt, mkt_errs = qc.load_price_history("0050", start, end, token)
     market_weak = False
     if mkt is not None and len(mkt):
         ml = mkt.iloc[-1]
         market_weak = bool(ml["close"] < ml["20MA"])
+        print(f"MARKET: 0050 資料日 {pd.Timestamp(ml['date']).strftime('%Y-%m-%d')} weak={market_weak}")
+    elif mkt_errs:
+        print("WARN: 0050 價格不足，大盤偏弱改視為否：" + "；".join(mkt_errs))
 
     alerts = []
+    panels = {}
+    reports = {}
     for sid in codes:
-        u = qc.load_stock_bundle(sid, start, end, token)
+        u, errs = qc.load_stock_bundle(sid, start, end, token)
         if u is None:
             alerts.append(
                 {
@@ -146,24 +173,28 @@ def main():
                     "vol_ratio": None,
                     "disp_active": False,
                     "market_weak": market_weak,
+                    "error": "；".join(errs) if errs else "無資料",
                 }
             )
-            continue
-        latest = u.iloc[-1]
-        disp = qc.disposition_status(sid, start, end, token, False)
-        alerts.append(qc.summarize_alert(sid, latest, market_weak, disp["active"]))
-
-    fixed_titles = {
-        "open": "Quant_Agent 開盤固定推播",
-        "midday": "Quant_Agent 盤中固定推播",
-        "close": "Quant_Agent 收盤固定推播",
-    }
-    title = fixed_titles.get(args.fixed, "Quant_Agent 達標即時監測")
-    msg_gmail = qc.format_alert_message(alerts, title=title, app_url="")
-    if push.get("app_url"):
-        msg_gmail = msg_gmail.rstrip() + "\n\n觀看完整數據（請點信件中的連結）"
-    msg = qc.format_alert_message(alerts, title=title, app_url=push.get("app_url", ""))
-    html = qc.format_alert_html(alerts, title=title, app_url=push.get("app_url", ""))
+        else:
+            panels[sid] = u
+            latest = u.iloc[-1]
+            disp = qc.disposition_status(sid, start, end, token, False)
+            alerts.append(qc.summarize_alert(sid, latest, market_weak, disp["active"]))
+        if slot == "close":
+            revenue = qc.fetch_data("TaiwanStockMonthRevenue", sid, fund_start, fund_end, token)
+            financials = qc.fetch_data("TaiwanStockFinancialStatements", sid, fund_start, fund_end, token)
+            rev_err = qc._fetch_error(revenue)
+            fin_err = qc._fetch_error(financials)
+            if rev_err:
+                print(f"WARN: {sid} 月營收 {rev_err}")
+            if fin_err:
+                print(f"WARN: {sid} 財報 {fin_err}")
+            reports[sid] = qc.assess_turnaround(
+                panels.get(sid),
+                _empty_frame_on_error(revenue),
+                _empty_frame_on_error(financials),
+            )
 
     state = qc.load_notify_state()
     fingerprint = "|".join(
@@ -171,17 +202,64 @@ def main():
         for a in alerts
     )
 
-    # 達標監測需符合觸發且狀態改變；固定時段則每次都推播。
-    triggered = [a for a in alerts if qc.is_trigger_alert(a)]
-    if not args.force and not args.fixed:
-        if not triggered:
-            print("NOTRIGGER: 無觸發條件（綠／黃／僅觀察／離場黃紅／醞釀），不推播")
-            print(msg)
-            return
-        if state.get("fingerprint") == fingerprint:
-            print("NOCHANGE: 燈號未變，略過推播")
-            print(msg)
-            return
+    if slot == "close":
+        for alert in alerts:
+            sid = alert["stock_id"]
+            report = reports[sid]
+            baseline = qc.turnaround_baseline(state, sid, report.get("data_date") or "")
+            qc.apply_turnaround_changes(report, baseline)
+        lights: dict[str, int] = {}
+        for alert in alerts:
+            label = alert.get("entry") or "紅燈"
+            lights[label] = lights.get(label, 0) + 1
+        control_rows = []
+        for sid in codes:
+            entry = notes.get(sid) or {}
+            panel = panels.get(sid)
+            control_rows.append(
+                {
+                    "note": entry.get("note") or "",
+                    "day_pct": qc.return_today(panel),
+                    "since_pct": qc.return_since(panel, entry.get("added") or ""),
+                }
+            )
+        overview = qc.format_daily_overview(
+            qc.market_state_sentence(mkt),
+            lights,
+            reports,
+            qc.control_group_sentence(control_rows),
+        )
+        blocks = [
+            qc.format_ticker_block(
+                alert["stock_id"],
+                reports[alert["stock_id"]],
+                alert=alert,
+                note=(notes.get(alert["stock_id"]) or {}).get("note") or "",
+                full=False,
+            )
+            for alert in alerts
+        ]
+        title = "Quant_Agent 收盤後分析"
+        msg = qc.format_close_report(overview, blocks)
+        html = qc.format_close_html(msg, app_url=push.get("app_url", ""))
+        msg_gmail = msg
+    else:
+        title = "Quant_Agent 13:00 盤中快照"
+        msg_gmail = qc.format_alert_message(alerts, title=title, app_url="")
+        if push.get("app_url"):
+            msg_gmail = msg_gmail.rstrip() + "\n\n觀看完整數據（請點信件中的連結）"
+        msg = qc.format_alert_message(alerts, title=title, app_url=push.get("app_url", ""))
+        html = qc.format_alert_html(alerts, title=title, app_url=push.get("app_url", ""))
+        triggered = [a for a in alerts if qc.is_trigger_alert(a)]
+        if not args.force:
+            if not triggered:
+                print("NOTRIGGER: 無觸發條件（綠／黃／僅觀察／離場黃紅／醞釀），不推播")
+                print(msg)
+                return
+            if state.get("fingerprint") == fingerprint:
+                print("NOCHANGE: 燈號未變，略過推播")
+                print(msg)
+                return
 
     if args.dry_run:
         print("DRYRUN: 已完成資料抓取與推播內容組裝，不實際送出")
@@ -223,12 +301,17 @@ def main():
     print(msg)
     print("PUSH:", results)
     if ok_any:
-        if args.fixed:
-            state[f"last_fixed_{args.fixed}"] = msg
-        else:
-            state["fingerprint"] = fingerprint
-            state["last_push"] = msg
-        qc.save_notify_state(state)
+        state["fingerprint"] = fingerprint
+        state["last_push"] = msg
+        if slot == "close":
+            state["last_fixed_close"] = msg
+            for sid, report in reports.items():
+                qc.store_turnaround_snapshot(state, sid, report.get("data_date") or "", report)
+        ok_state, state_info = qc.save_notify_state(state)
+        print("STATE:", state_info)
+        if not ok_state:
+            print("WARN: 去重狀態未寫入 persistent-data，下次可能重複推播")
+            sys.exit(3)
     else:
         sys.exit(2)
 
