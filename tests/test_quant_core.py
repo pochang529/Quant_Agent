@@ -1,0 +1,512 @@
+"""Core rules without network: gates, lights, zones, peers, costs, calendar."""
+from __future__ import annotations
+
+from datetime import datetime
+
+import numpy as np
+import pandas as pd
+import pytest
+
+import quant_core as qc
+
+
+def _dates(n: int, start: str = "2024-01-02") -> pd.DatetimeIndex:
+    return pd.bdate_range(start, periods=n)
+
+
+def make_panel(
+    n: int = 40,
+    closes=None,
+    volumes=None,
+    foreign_net=None,
+    trust_net=None,
+    margin_buy=None,
+    margin_sell=None,
+    margin_cash=None,
+    margin_today=None,
+    margin_yday=None,
+) -> pd.DataFrame:
+    dates = _dates(n)
+    closes = np.asarray(100 + np.arange(n) if closes is None else closes, dtype=float)
+    volumes = np.asarray(np.full(n, 1_000_000.0) if volumes is None else volumes, dtype=float)
+    foreign_net = np.asarray(np.zeros(n) if foreign_net is None else foreign_net, dtype=float)
+    trust_net = np.asarray(np.zeros(n) if trust_net is None else trust_net, dtype=float)
+    price = pd.DataFrame(
+        {
+            "date": dates.strftime("%Y-%m-%d"),
+            "close": closes,
+            "max": closes + 1,
+            "min": closes - 1,
+            "Trading_Volume": volumes,
+        }
+    )
+    inst_rows = []
+    for i, day in enumerate(dates):
+        fn = float(foreign_net[i])
+        tn = float(trust_net[i])
+        inst_rows.append(
+            {
+                "date": day.strftime("%Y-%m-%d"),
+                "name": "Foreign_Investor",
+                "buy": max(fn, 0.0),
+                "sell": max(-fn, 0.0),
+            }
+        )
+        inst_rows.append(
+            {
+                "date": day.strftime("%Y-%m-%d"),
+                "name": "Investment_Trust",
+                "buy": max(tn, 0.0),
+                "sell": max(-tn, 0.0),
+            }
+        )
+    margin = {"date": dates.strftime("%Y-%m-%d")}
+    if margin_buy is not None:
+        margin["MarginPurchaseBuy"] = margin_buy
+    if margin_sell is not None:
+        margin["MarginPurchaseSell"] = margin_sell
+    if margin_cash is not None:
+        margin["MarginPurchaseCashRepayment"] = margin_cash
+    if margin_today is not None:
+        margin["MarginPurchaseTodayBalance"] = margin_today
+    if margin_yday is not None:
+        margin["MarginPurchaseYesterdayBalance"] = margin_yday
+    return qc.build_panel(price, pd.DataFrame(inst_rows), pd.DataFrame(margin))
+
+
+def _balances(n: int, daily_change: list[float]) -> tuple[list[float], list[float]]:
+    """Yesterday/today balances. daily_change is aligned to the last len(daily_change) days."""
+    changes = [0.0] * (n - len(daily_change)) + list(daily_change)
+    yesterday = []
+    today = []
+    balance = 10_000.0
+    for change in changes:
+        yesterday.append(balance)
+        balance = balance + change
+        today.append(balance)
+    return yesterday, today
+
+
+def test_margin_balance_change_prefers_published_balance():
+    margin = pd.DataFrame(
+        {
+            "MarginPurchaseBuy": [500, 500],
+            "MarginPurchaseSell": [0, 0],
+            "MarginPurchaseCashRepayment": [0, 0],
+            "MarginPurchaseYesterdayBalance": [1000, 900],
+            "MarginPurchaseTodayBalance": [900, 700],
+        }
+    )
+    change = qc.margin_balance_change(margin)
+    assert change.tolist() == [-100, -200]
+
+
+def test_margin_formula_subtracts_cash_repayment_when_balance_missing():
+    margin = pd.DataFrame(
+        {
+            "MarginPurchaseBuy": [500],
+            "MarginPurchaseSell": [100],
+            "MarginPurchaseCashRepayment": [450],
+        }
+    )
+    assert qc.margin_balance_change(margin).iloc[0] == pytest.approx(-50)
+
+    no_cash = pd.DataFrame({"MarginPurchaseBuy": [10], "MarginPurchaseSell": [3]})
+    assert qc.margin_balance_change(no_cash).iloc[0] == pytest.approx(7)
+
+
+def test_gate1_follows_balance_not_buy_minus_sell():
+    n = 40
+    yday, today = _balances(n, [-100, -80, -50])
+    # Buy minus sell is positive, which used to look like margin increased.
+    panel = make_panel(
+        n=n,
+        margin_buy=[500] * n,
+        margin_sell=[0] * n,
+        margin_cash=[0] * n,
+        margin_today=today,
+        margin_yday=yday,
+    )
+    last = panel.iloc[-1]
+    assert panel["margin_change"].iloc[-3:].tolist() == pytest.approx([-100, -80, -50])
+    assert last["gate1"] == 1
+    assert last["xgate1"] == 0
+
+
+def test_exit_gate_follows_balance_increase():
+    n = 40
+    yday, today = _balances(n, [40, 60, 80])
+    # Cash repayment exceeds buy, so buy-sell-cash is negative while the balance rose.
+    panel = make_panel(
+        n=n,
+        closes=200 - np.arange(n),
+        foreign_net=np.array([0.0] * (n - 3) + [-20, -20, -20]),
+        margin_buy=[10] * n,
+        margin_sell=[0] * n,
+        margin_cash=[500] * n,
+        margin_today=today,
+        margin_yday=yday,
+    )
+    last = panel.iloc[-1]
+    assert panel["margin_change"].iloc[-3:].tolist() == pytest.approx([40, 60, 80])
+    assert last["xgate1"] == 1
+    assert last["xgate2"] == 1
+    assert last["xgate3"] == 1
+    assert last["exit_red"] == 1
+    assert last["gate1"] == 0
+
+
+def test_entry_lights_and_brewing():
+    n = 40
+    yday, today = _balances(n, [-10, -10, -10])
+    foreign = np.array([0.0] * (n - 3) + [30, 30, 30])
+    volumes = np.full(n, 1_000_000.0)
+    volumes[-3:] = 20_000_000.0
+    green = make_panel(
+        n=n,
+        volumes=volumes,
+        foreign_net=foreign,
+        margin_buy=[0] * n,
+        margin_sell=[0] * n,
+        margin_today=today,
+        margin_yday=yday,
+    )
+    last = green.iloc[-1]
+    assert last["gate1"] == 1
+    assert last["gate2"] == 1
+    assert last["gate3"] == 1
+    assert last["green"] == 1
+    assert last["yellow"] == 0
+    assert int(last["pass_count"]) == 3
+
+    flat_volume = make_panel(
+        n=n,
+        foreign_net=foreign,
+        margin_buy=[0] * n,
+        margin_sell=[0] * n,
+        margin_today=today,
+        margin_yday=yday,
+    )
+    brew = flat_volume.iloc[-1]
+    assert brew["gate3"] == 0
+    assert brew["yellow"] == 1
+    assert brew["brewing"] == 1
+    assert brew["green"] == 0
+
+
+def test_zone_thresholds_and_position_context():
+    assert qc.classify_zone_percentile(19.9)[0] == "區段偏低"
+    assert qc.classify_zone_percentile(20)[0] == "區段中性"
+    assert qc.classify_zone_percentile(80)[0] == "區段中性"
+    assert qc.classify_zone_percentile(80.1)[0] == "區段偏高"
+    assert qc.classify_zone_percentile(None)[0] == "資料不足"
+
+    assert qc.classify_ma_gap_band(-10)[0] == "深低於月線"
+    assert qc.classify_ma_gap_band(-0.01)[0] == "月線下方"
+    assert qc.classify_ma_gap_band(0)[0] == "月線上方"
+    assert qc.classify_ma_gap_band(10)[0] == "月線上方"
+    assert qc.classify_ma_gap_band(10.01)[0] == "遠高於月線"
+
+    high = qc.position_context(
+        pd.Series({"px_pct60": 90.0, "px_pct120": 88.0, "ma_gap_pct": 12.0, "dist_high60_pct": -1.0, "dist_low60_pct": 30.0}),
+        3,
+    )
+    assert "偏高" in high["primary_zone"]
+    assert high["struct"] == "進場綠燈（結構已確認）"
+    assert "偏高" in high["combo"]
+
+    low = qc.position_context(
+        pd.Series({"px_pct60": 10.0, "px_pct120": 15.0, "ma_gap_pct": -4.0, "dist_high60_pct": -20.0, "dist_low60_pct": 2.0}),
+        1,
+    )
+    assert "未確認" in low["combo"]
+    assert "偏低" in low["primary_zone"]
+
+
+def test_peers_match_gate_set_not_pass_count():
+    hist = pd.DataFrame(
+        {
+            "date": pd.date_range("2024-01-01", periods=6),
+            "close": [10, 11, 12, 13, 14, 15],
+            "pass_count": [2, 2, 2, 3, 1, 2],
+            "gate1": [1, 1, 0, 1, 1, 1],
+            "gate2": [1, 0, 1, 1, 0, 1],
+            "gate3": [0, 1, 1, 1, 0, 0],
+            "ma_gap_pct": [1.0, 1.0, 1.0, 30.0, 1.0, 1.0],
+            "vol_ratio": [1, 1, 1, 1, 1, 1],
+            "brewing": [1, 0, 0, 0, 0, 1],
+        }
+    )
+    same = qc.find_peer_indices(
+        hist, 2, 1.0, gap_tol=8, exclude_date="2024-01-01", gate1=1, gate2=1, gate3=0
+    )
+    # Row 0 is today. Row 5 is the only other G1+G2. Row 1 and row 2 are other 2/3 combos.
+    assert list(same) == [5]
+    loose = qc.find_peer_indices(hist, 2, 1.0, gap_tol=8, exclude_date="2024-01-01")
+    assert set(loose.tolist()) == {1, 2, 5}
+    far = qc.find_peer_indices(hist, 3, 1.0, gap_tol=8, gate1=1, gate2=1, gate3=1)
+    assert list(far) == []
+
+
+def test_clustered_triggers_and_incomplete_horizons():
+    assert list(qc.dedupe_clustered_triggers(np.array([5, 0, 1, 2, 8, 9, 2]))) == [0, 5, 8]
+    assert list(qc.dedupe_clustered_triggers(np.array([], dtype=int))) == []
+
+    closes = [100, 90, 90, 90, 80, 100, 200, 300]
+    hist = pd.DataFrame(
+        {
+            "date": pd.date_range("2024-03-01", periods=len(closes), freq="B"),
+            "close": closes,
+            "pass_count": [2] * len(closes),
+            "gate1": [1] * len(closes),
+            "gate2": [1] * len(closes),
+            "gate3": [0] * len(closes),
+            "ma_gap_pct": [0.0] * len(closes),
+            "vol_ratio": [1.0] * len(closes),
+            "brewing": [0] * len(closes),
+        }
+    )
+    # Index 0 completes a 3-day window (down). Index 5 cannot.
+    raw = np.array([0, 1, 2, 5])
+    events = qc.dedupe_clustered_triggers(raw)
+    assert list(events) == [0, 5]
+    paths = qc.peer_forward_paths(hist, events, horizon=3)
+    assert paths.loc[paths["peer_id"] == 1, "day"].max() < 3
+    stats = qc.peer_stats_at_horizon(paths, 3)
+    assert stats["n"] == 1
+    assert stats["n_incomplete"] == 1
+    assert stats["up_rate"] == 0
+    assert stats["median"] < 0
+
+    events_tbl = qc.peer_trigger_events(hist, np.array([5]), horizons=(5, 10))
+    assert events_tbl.iloc[0]["方向"] == "未完"
+    assert pd.isna(events_tbl.iloc[0]["後5日%"])
+
+
+def test_conversion_rate_looks_forward_only():
+    hits, n = qc.conversion_rate(pd.Series([1, 1, 0, 0, 0]), pd.Series([0, 0, 0, 1, 0]), 3)
+    assert (hits, n) == (2, 2)
+    hits, n = qc.conversion_rate(pd.Series([1, 0]), pd.Series([1, 0]), 3)
+    assert (hits, n) == (0, 1)
+    hits, n = qc.conversion_rate(pd.Series([0, 0, 0, 1]), pd.Series([0, 0, 0, 0]), 5)
+    assert (hits, n) == (0, 1)
+
+
+def test_event_backtest_fees_win_rate_and_buy_hold():
+    fee = qc.FEE_RATE
+    tax = qc.SELL_TAX_RATE
+    expected = (110 * (1 - fee - tax)) / (100 * (1 + fee)) - 1
+    hist = pd.DataFrame(
+        {
+            "date": pd.date_range("2024-04-01", periods=4, freq="B"),
+            "close": [100.0, 100.0, 110.0, 110.0],
+            "green": [0, 1, 1, 0],
+            "exit_red": [0, 0, 0, 1],
+        }
+    )
+    result = qc.event_backtest(hist)
+    assert result["n_trades"] == 1
+    assert result["win_rate"] == 1
+    assert result["open_settled"] is False
+    assert result["trades"][0]["ret_pct"] == pytest.approx(expected * 100)
+    assert result["total_return_pct"] == pytest.approx(expected * 100)
+    assert result["avg_return_pct"] == pytest.approx(expected * 100)
+
+    shares = 1.0 / (100 * (1 + fee))
+    equity = [1.0, shares * 100, shares * 110, shares * 110 * (1 - fee - tax)]
+    assert result["equity"] == pytest.approx(equity)
+    assert result["max_drawdown_pct"] == pytest.approx(qc.max_drawdown_pct(equity))
+
+    held = pd.DataFrame(
+        {
+            "date": pd.date_range("2024-05-01", periods=3, freq="B"),
+            "close": [100.0, 100.0, 130.0],
+            "green": [0, 1, 1],
+            "exit_red": [0, 0, 0],
+        }
+    )
+    open_trade = qc.event_backtest(held)
+    assert open_trade["n_trades"] == 0
+    assert open_trade["win_rate"] is None
+    assert open_trade["n_force_settled"] == 1
+    assert open_trade["total_return_pct"] > 0
+
+    conflict = pd.DataFrame(
+        {
+            "date": pd.date_range("2024-06-03", periods=1, freq="B"),
+            "close": [100.0],
+            "green": [1],
+            "exit_red": [1],
+        }
+    )
+    assert qc.event_backtest(conflict)["n_trades"] == 0
+    flat = qc.round_trip_return_pct(100, 100)
+    assert flat < 0
+    assert flat == pytest.approx(((1 - fee - tax) / (1 + fee) - 1) * 100)
+
+
+def test_trading_day_holidays_and_finmind_override(monkeypatch):
+    new_year = datetime(2026, 1, 1, 10, 0)
+    assert qc.is_tw_trading_day(new_year) is False
+    ok, why = qc.explain_tw_trading_day(new_year)
+    assert ok is False and "休市" in why
+
+    resume = datetime(2026, 1, 2, 10, 30)
+    assert qc.is_tw_trading_day(resume) is True
+    assert qc.is_tw_market_session(resume) is True
+    assert qc.is_tw_market_session(datetime(2026, 1, 1, 10, 0)) is False
+    assert qc.is_tw_trading_day(datetime(2026, 2, 16, 11, 0)) is False
+    assert qc.is_tw_trading_day(datetime(2026, 1, 3, 11, 0)) is False
+
+    calls = []
+
+    def boom(start, end, token):
+        calls.append(token)
+        return {"2026-01-03"}
+
+    monkeypatch.setattr(qc, "fetch_tw_trading_dates", boom)
+    ok, why = qc.explain_tw_trading_day(datetime(2026, 1, 3, 10, 0), token="tok")
+    assert ok is False and why == "週末" and calls == []
+
+    monkeypatch.setattr(qc, "fetch_tw_trading_dates", lambda start, end, token: set())
+    ok, why = qc.explain_tw_trading_day(datetime(2026, 1, 5, 10, 0), token="tok")
+    assert ok is False and "FinMind" in why
+
+    monkeypatch.setattr(qc, "fetch_tw_trading_dates", lambda start, end, token: {"2026-01-01"})
+    ok, why = qc.explain_tw_trading_day(datetime(2026, 1, 1, 10, 0), token="tok")
+    assert ok is True and "FinMind" in why
+
+    monkeypatch.setattr(qc, "fetch_tw_trading_dates", lambda start, end, token: None)
+    ok, why = qc.explain_tw_trading_day(datetime(2026, 1, 1, 10, 0), token="tok")
+    assert ok is False and "內建" in why
+
+
+def test_fetch_errors_and_price_only_market(monkeypatch):
+    df = qc.fetch_data("TaiwanStockPrice", "2330", "2024-01-01", "2024-01-31", "")
+    assert df.empty
+    assert "缺少" in df.attrs["fetch_error"]
+
+    class Resp:
+        status_code = 401
+        text = "nope"
+
+        def json(self):
+            return {"msg": "invalid token secret-token", "status": 401}
+
+    monkeypatch.setattr(qc.requests, "get", lambda *args, **kwargs: Resp())
+    failed = qc.fetch_data("TaiwanStockPrice", "2330", "2024-01-01", "2024-01-31", "secret-token")
+    assert failed.empty
+    assert "invalid token" in failed.attrs["fetch_error"]
+    assert "secret-token" not in failed.attrs["fetch_error"]
+
+    def only_price(dataset, data_id, start, end, token):
+        if dataset != "TaiwanStockPrice":
+            raise AssertionError(dataset)
+        dates = _dates(25)
+        return pd.DataFrame({"date": dates.strftime("%Y-%m-%d"), "close": 100 + np.arange(25)})
+
+    monkeypatch.setattr(qc, "fetch_data", only_price)
+    price, errs = qc.load_price_history("0050", "2024-01-01", "2024-06-01", "tok")
+    assert errs == []
+    assert price is not None and len(price) >= 1
+    assert "20MA" in price.columns
+
+    def broken(dataset, data_id, start, end, token):
+        return qc._empty_fetch(f"{dataset}/{data_id} 連線失敗：timeout")
+
+    monkeypatch.setattr(qc, "fetch_data", broken)
+    panel, errs = qc.load_stock_bundle("2330", "2024-01-01", "2024-06-01", "tok")
+    assert panel is None
+    assert any("TaiwanStockPrice/2330" in err for err in errs)
+    assert any("TaiwanStockMarginPurchaseShortSale/2330" in err for err in errs)
+
+
+def test_alert_message_labels_data_date():
+    msg = qc.format_alert_message(
+        [
+            {
+                "stock_id": "2330",
+                "date": "2026-01-05",
+                "close": 100,
+                "entry": "資料失敗",
+                "exit": "-",
+                "pass_count": 0,
+                "x_pass": 0,
+                "brewing": False,
+                "ma_gap_pct": None,
+                "vol_ratio": None,
+                "error": "價格 HTTP 500",
+            }
+        ],
+        title="測試",
+    )
+    assert "資料日：2026-01-05" in msg
+    assert "非盤中即時" in msg
+    assert "價格 HTTP 500" in msg
+    assert "2330｜資料日2026-01-05" in msg
+
+
+def _isolate_storage(monkeypatch, tmp_path):
+    monkeypatch.setattr(qc, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(qc, "POSITIONS_PATH", tmp_path / "positions.json")
+    monkeypatch.setattr(qc, "STATE_PATH", tmp_path / "notify_state.json")
+
+
+def test_positions_and_notify_state_roundtrip_remote(monkeypatch, tmp_path):
+    _isolate_storage(monkeypatch, tmp_path)
+    store: dict[str, str] = {}
+
+    def fake_fetch(path, cfg=None):
+        if path in store:
+            return "ok", store[path], "sha"
+        return "missing", None, None
+
+    def fake_push(path, text, message, cfg=None):
+        store[path] = text
+        return True, f"已永久寫入 example@persistent-data:{path}"
+
+    monkeypatch.setattr(qc, "fetch_github_text", fake_fetch)
+    monkeypatch.setattr(qc, "push_github_text", fake_push)
+    cfg = {"token": "x", "repo": "o/r", "branch": "persistent-data"}
+
+    record, ok, info = qc.add_position({"stock_id": "2330", "entry_price": 500.0, "lots": 1}, cfg=cfg)
+    assert ok
+    assert "永久" in info
+    assert store and qc.POSITIONS_GITHUB_PATH in store
+    (tmp_path / "positions.json").unlink()
+    loaded, warn = qc.load_positions(cfg)
+    assert warn == ""
+    assert loaded[0]["id"] == record["id"]
+    assert loaded[0]["stock_id"] == "2330"
+
+    ok, info = qc.save_notify_state({"fingerprint": "2330:紅燈"}, cfg)
+    assert ok
+    assert qc.NOTIFY_STATE_GITHUB_PATH in store
+    (tmp_path / "notify_state.json").unlink()
+    state = qc.load_notify_state(cfg)
+    assert state["fingerprint"] == "2330:紅燈"
+    assert "saved_at" in state
+
+
+def test_save_positions_without_token_stays_local(monkeypatch, tmp_path):
+    _isolate_storage(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        qc,
+        "load_github_config",
+        lambda overrides=None: {
+            "token": "",
+            "repo": "o/r",
+            "branch": "persistent-data",
+            "path": "data/watchlist.txt",
+        },
+    )
+
+    def boom(*args, **kwargs):
+        raise AssertionError("network")
+
+    monkeypatch.setattr(qc.requests, "get", boom)
+    monkeypatch.setattr(qc.requests, "put", boom)
+    ok, info = qc.save_positions([{"id": "a", "stock_id": "6217"}], cfg={"token": ""})
+    assert ok is False
+    assert "GITHUB_TOKEN" in info
+    assert (tmp_path / "positions.json").exists()
